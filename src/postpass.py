@@ -15,7 +15,7 @@ All passes produce programs that pass verify_program().
 from __future__ import annotations
 import random
 import time
-from src.utils import Puzzle, Instruction, apply_op, VALID_OPS
+from src.utils import Puzzle, Instruction, apply_op, VALID_OPS, diag_warn
 from src.verifier import verify_program
 
 
@@ -26,59 +26,89 @@ from src.verifier import verify_program
 def remove_dead_ops(puzzle: Puzzle, program: list[Instruction]) -> list[Instruction]:
     """
     Remove instructions whose destination register is overwritten before it is
-    ever read AND whose result value never satisfies a target.
+    ever read AND whose result value isn't needed to satisfy a target.
 
-    Algorithm (single backward scan):
-      - Track which registers are "needed" at each point.
-      - An instruction is live if its dst register is in the needed set at
-        that point OR if its result value is in puzzle.targets.
-      - After scanning backwards, re-filter to keep only live instructions.
+    Unlike naive backward DCE that keeps *every* hit of a target value even
+    when the same target was produced elsewhere, this version tracks per-target
+    step occurrences:
+      1. Forward pass records result values and candidate step lists per target.
+      2. Single-occurrence targets are pinned immediately and backward-marked.
+      3. Multi-occurrence targets reuse an already-live step for free if one
+         exists; otherwise their earliest occurrence is pinned and backward-marked.
     """
     if not program:
         return program
 
     n = len(program)
-    targets = set(puzzle.targets)
-    seeds = set(puzzle.seeds)
+    seed_set = set(puzzle.seeds)
+    need_targets = set(puzzle.targets) - seed_set
 
-    # Forward simulation: track register values so we know what each
-    # instruction produces (needed to check "result in targets").
     regs: list[int | None] = [None] * puzzle.registers
     for i, v in enumerate(puzzle.seeds):
         regs[i] = v
 
-    result_values: list[int | None] = []
-    for inst in program:
+    result_values: list[int | None] = [None] * n
+    tgt_steps: dict[int, list[int]] = {}
+    for idx, inst in enumerate(program):
         a = regs[inst.src1]
         b = regs[inst.src2]
         r = apply_op(inst.op, a, b, puzzle.value_limit) if (a is not None and b is not None) else None
-        result_values.append(r)
-        if r is not None:
-            regs[inst.dst] = r
+        if r is None:
+            return program
+        result_values[idx] = r
+        regs[inst.dst] = r
+        if r in need_targets:
+            tgt_steps.setdefault(r, []).append(idx)
 
-    # Backward scan: which registers are needed AFTER step i?
-    # A register is needed if it will be used as src1/src2 in a future instruction.
-    needed: set[int] = set()
+    # Map each step i to the exact earlier producer steps of its src1, src2 operands.
+    # Notice: register-level dependency graph is uniquely fixed given `program`!
+    last_writer: dict[int, int] = {}
+    deps: list[tuple[int, int]] = [(-1, -1)] * n
+    regs_sim: list[int | None] = [None] * puzzle.registers
+    for i, v in enumerate(puzzle.seeds):
+        regs_sim[i] = v
+    for idx, inst in enumerate(program):
+        d1 = last_writer.get(inst.src1, -1)
+        d2 = last_writer.get(inst.src2, -1)
+        deps[idx] = (d1, d2)
+        if result_values[idx] is not None:
+            last_writer[inst.dst] = idx
 
-    # At the end, no register is needed (targets are recorded during simulation)
     live = [False] * n
+    stack: list[int] = []
 
-    for i in range(n - 1, -1, -1):
-        inst = program[i]
-        result_val = result_values[i]
+    def _mark_cone(start_step: int) -> None:
+        if start_step < 0 or live[start_step]:
+            return
+        stack.append(start_step)
+        while stack:
+            cur = stack.pop()
+            if cur < 0 or live[cur]:
+                continue
+            live[cur] = True
+            d1, d2 = deps[cur]
+            if d1 >= 0 and not live[d1]:
+                stack.append(d1)
+            if d2 >= 0 and not live[d2]:
+                stack.append(d2)
 
-        # This instruction is live if:
-        # (a) its dst is currently needed by a later instruction, OR
-        # (b) its result is a target value (must have been produced)
-        is_target_hit = result_val is not None and result_val in targets
-        if inst.dst in needed or is_target_hit:
-            live[i] = True
-            # This instruction reads src1 and src2, so they become needed
-            needed.discard(inst.dst)  # dst is now "satisfied" by this inst
-            needed.add(inst.src1)
-            needed.add(inst.src2)
-        # If not live: dst is overwritten (or never read), skip
+    # Pin unique-hit targets first
+    multi: list[list[int]] = []
+    for t_val, steps in tgt_steps.items():
+        if len(steps) == 1:
+            _mark_cone(steps[0])
+        else:
+            multi.append(steps)
 
+    # Multi-hit targets: reuse an already-live hit if possible, else earliest step
+    if multi:
+        # Sort shortest-first or lowest-earliest-step first for deterministic minimal growth
+        multi.sort(key=lambda s: s[0])
+        for steps in multi:
+            if not any(live[s] for s in steps):
+                _mark_cone(steps[0])
+
+    # Fallback: if original program was invalid and missed a target, keep conservative behavior
     return [program[i] for i in range(n) if live[i]]
 
 
@@ -151,7 +181,7 @@ def _peephole_algebra_pass(puzzle: Puzzle, program: list[Instruction]) -> list[I
     Collapse adjacent constant/algebraic adjustment chains across live registers,
     e.g., `(x + c1) + c2 -> x + c3` when `c3 = c1 + c2` (or inverse ops) already live.
     """
-    if len(program) <= 2:
+    if len(program) <= 1:
         return program
 
     cur = list(program)
@@ -184,6 +214,7 @@ def _peephole_algebra_pass(puzzle: Puzzle, program: list[Instruction]) -> list[I
 
             # Check immediate next few instructions using ins_i.dst while src1/src2 remain intact
             r_track = list(regs_after)
+            live_v2r = dict(val_to_reg)
             for j in range(i + 1, min(n, i + 8)):
                 ins_j = cur[j]
                 va = r_track[ins_j.src1]
@@ -197,12 +228,10 @@ def _peephole_algebra_pass(puzzle: Puzzle, program: list[Instruction]) -> list[I
                 if ins_j.src1 == ins_i.dst or ins_j.src2 == ins_i.dst:
                     other_r = ins_j.src2 if ins_j.src1 == ins_i.dst else ins_j.src1
                     other_v = vb if ins_j.src1 == ins_i.dst else va
-                    # Case 1: direct identity shortcut `(a op c1) op2 c2 == a` (or another live reg!)
+                    # Case 1: direct identity shortcut `(a op c1) op2 c2 == a`
                     if r_track[ins_i.src1] == a and res_j == a and ins_i.src1 != ins_i.dst:
-                        # Replace j with identity? Only if future reads of j's dst can use src1
                         cand = list(cur)
                         src_live = ins_i.src1
-                        ok_alias = True
                         for k in range(j + 1, n):
                             kn = cand[k]
                             ns1 = src_live if kn.src1 == ins_j.dst else kn.src1
@@ -211,33 +240,55 @@ def _peephole_algebra_pass(puzzle: Puzzle, program: list[Instruction]) -> list[I
                                 cand[k] = Instruction(kn.op, ns1, ns2, kn.dst)
                             if cand[k].dst == ins_j.dst or cand[k].dst == src_live:
                                 break
-                        if ok_alias:
-                            cc = remove_dead_ops(puzzle, cand)
-                            if len(cc) < len(cur) and verify_program(puzzle, cc).valid:
-                                return _peephole_algebra_pass(puzzle, cc)
+                        cc = remove_dead_ops(puzzle, cand)
+                        if len(cc) < len(cur) and verify_program(puzzle, cc).valid:
+                            return _peephole_algebra_pass(puzzle, cc)
 
-                    # Case 2: `(a + b) + c2` or `(a - b) + c2` where `b +- c2` is already live
-                    if r_track[ins_i.src1] == a and ins_i.op in ("+", "-") and ins_j.op in ("+", "-") and ins_j.src1 == ins_i.dst:
+                    # Case 2: `(a + b) + c2`, `(a - b) + c2`, `c2 + (a +- b)`, or `(a +- b) - c2`
+                    if (
+                        r_track[ins_i.src1] == a
+                        and ins_i.op in ("+", "-")
+                        and ins_j.op in ("+", "-")
+                        and (ins_j.src1 == ins_i.dst or ins_j.op == "+")
+                    ):
                         delta = (b if ins_i.op == "+" else -b) + (other_v if ins_j.op == "+" else -other_v)
-                        if delta != 0 and abs(delta) in val_to_reg and r_track[val_to_reg[abs(delta)]] == abs(delta):
-                            op_new = "+" if delta > 0 else "-"
-                            cand = list(cur)
-                            cand[j] = Instruction(op_new, ins_i.src1, val_to_reg[abs(delta)], ins_j.dst)
-                            cc = remove_dead_ops(puzzle, cand)
-                            if len(cc) < len(cur) and verify_program(puzzle, cc).valid:
-                                return _peephole_algebra_pass(puzzle, cc)
+                        if delta != 0:
+                            r_d = live_v2r.get(abs(delta))
+                            if r_d is not None and r_d != ins_i.dst and r_track[r_d] == abs(delta):
+                                op_new = "+" if delta > 0 else "-"
+                                cand = list(cur)
+                                cand[j] = Instruction(op_new, ins_i.src1, r_d, ins_j.dst)
+                                cc = remove_dead_ops(puzzle, cand)
+                                if len(cc) < len(cur) and verify_program(puzzle, cc).valid:
+                                    return _peephole_algebra_pass(puzzle, cc)
 
-                    # Case 3: `(a * b) * c2` where `b * c2` is already live
+                    # Case 3: `(a * b) * c2` where `b * c2` is live
                     if r_track[ins_i.src1] == a and ins_i.op == "*" and ins_j.op == "*":
                         prod_bc = b * other_v
-                        if prod_bc in val_to_reg and r_track[val_to_reg[prod_bc]] == prod_bc:
+                        r_p = live_v2r.get(prod_bc)
+                        if r_p is not None and r_p != ins_i.dst and r_track[r_p] == prod_bc:
                             cand = list(cur)
-                            cand[j] = Instruction("*", ins_i.src1, val_to_reg[prod_bc], ins_j.dst)
+                            cand[j] = Instruction("*", ins_i.src1, r_p, ins_j.dst)
                             cc = remove_dead_ops(puzzle, cand)
                             if len(cc) < len(cur) and verify_program(puzzle, cc).valid:
                                 return _peephole_algebra_pass(puzzle, cc)
 
+                    # Case 4: `(a * b) + a -> a * (b + 1)` or `(a * b) - a -> a * (b - 1)` when `b +- 1` is live
+                    if r_track[ins_i.src1] == a and r_track[ins_i.src2] == b and ins_i.op == "*" and ins_j.op in ("+", "-") and (ins_j.src1 == ins_i.dst or ins_j.op == "+"):
+                        if other_v == a:
+                            cand_mul = (b + 1) if ins_j.op == "+" else (b - 1)
+                            if cand_mul > 1:
+                                r_m = live_v2r.get(cand_mul)
+                                if r_m is not None and r_m != ins_i.dst and r_track[r_m] == cand_mul:
+                                    cand = list(cur)
+                                    cand[j] = Instruction("*", ins_i.src1, r_m, ins_j.dst)
+                                    cc = remove_dead_ops(puzzle, cand)
+                                    if len(cc) < len(cur) and verify_program(puzzle, cc).valid:
+                                        return _peephole_algebra_pass(puzzle, cc)
+
                 r_track[ins_j.dst] = res_j
+                if ins_j.dst != ins_i.dst:
+                    live_v2r[res_j] = ins_j.dst
                 if ins_j.dst == ins_i.dst or ins_j.dst == ins_i.src1 or ins_j.dst == ins_i.src2:
                     break
 
@@ -362,10 +413,15 @@ def postprocess(
     run_annealing: bool = True,
     annealing_budget: float = 2.0,
     random_seed: int | None = None,
+    sa_threads: int = 1,
 ) -> list[Instruction]:
     """
-    Run the full post-processing pipeline on a valid program.
-    Returns the (hopefully shorter) improved program.
+    Run the full post-processing pipeline on a valid program:
+      1. Duplicate-target-safe dead-op elimination (`remove_dead_ops`).
+      2. Live-register value forwarding & algebraic peephole (`peephole`).
+      3. C++17 Exact Bit-Parallel Knockout & alias forwarding (`knockout_program`).
+      4. C++17 Slack Simulated Annealing (`slack_anneal_program`) when `run_annealing` is True,
+         falling back cleanly to Python `simulated_annealing` if `g++` is unavailable.
     """
     # Pass 1: dead-op elimination
     program = remove_dead_ops(puzzle, program)
@@ -373,14 +429,28 @@ def postprocess(
     # Pass 2: peephole
     program = peephole(puzzle, program)
 
-    # Pass 3: simulated annealing (optional, time-bounded)
-    if run_annealing and len(program) > 0:
+    # Pass 3: C++17 exact knockout / alias forwarding (fast & monotonic)
+    try:
+        from src.sa_engine import knockout_program, slack_anneal_program, get_sa_clib
+        if get_sa_clib() is not None and len(program) > 2:
+            program = knockout_program(puzzle, program, deep_pair=True)
+            if run_annealing and annealing_budget > 0.0:
+                sa_seed = 42 if random_seed is None else int(random_seed)
+                program = slack_anneal_program(
+                    puzzle, program, time_budget=annealing_budget, max_slack=8, seed=sa_seed,
+                    n_threads=max(1, int(sa_threads)),
+                )
+            return remove_dead_ops(puzzle, program)
+    except Exception as exc_sa:
+        diag_warn("postpass_sa_engine", f"{puzzle.id} C++17 sa_engine failed", exc_sa, fatal_in_strict=True)
+
+    # Pass 4 (Python fallback if C++17 g++ unavailable): simulated annealing
+    if run_annealing and len(program) > 0 and annealing_budget > 0.0:
         program = simulated_annealing(
             puzzle, program,
             time_budget=annealing_budget,
             random_seed=random_seed,
         )
-        # Final dead-op pass after annealing
         program = remove_dead_ops(puzzle, program)
 
     return program

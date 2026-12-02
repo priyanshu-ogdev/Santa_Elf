@@ -27,7 +27,9 @@ def solve(puzzle: Puzzle) -> list[Instruction]:
         from src.solvers import fallback
         return fallback.solve(puzzle)
 
-    result = _best_first_search(puzzle)
+    max_s = 150_000 if puzzle.value_limit <= 40 else 80_000
+    t_lim = 0.8 if puzzle.value_limit <= 40 else 0.25
+    result = _best_first_search(puzzle, max_states=max_s, time_limit=t_lim)
     if result is not None:
         return result
 
@@ -83,10 +85,17 @@ def _best_first_search(
 
                         if targets <= new_state:
                             defs = {res: (op_s, va, vb) for (op_s, va, vb, res) in new_path}
+                            from src.verifier import verify_program
                             try:
-                                return compile_dag(puzzle, defs)
+                                c_prog = compile_dag(puzzle, defs)
+                                if verify_program(puzzle, c_prog).valid:
+                                    return c_prog
                             except Exception:
-                                return _path_to_instructions_linear(new_path, seeds, puzzle.registers)
+                                pass
+                            lin_p = _path_to_instructions_linear(new_path, seeds, puzzle.registers)
+                            if verify_program(puzzle, lin_p).valid:
+                                return lin_p
+                            return None
 
                         if visited.get(new_state, 10**9) > new_steps:
                             visited[new_state] = new_steps

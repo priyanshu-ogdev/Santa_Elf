@@ -362,8 +362,6 @@ def solve(puzzle: Puzzle, *, random_seed: Optional[int] = None) -> list[Instruct
     `random_seed`: if set, adds a small random perturbation to target ordering
     for use in multi-start ensembles.
     """
-    from src.solvers.fallback import _build_target as _fallback_build
-
     pool = LivePool(puzzle.seeds)
     instructions: list[Instruction] = []
     remaining = set(puzzle.targets)

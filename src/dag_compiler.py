@@ -20,6 +20,13 @@ import time
 from collections import defaultdict
 from src.utils import Puzzle, Instruction
 
+# ---------------------------------------------------------------------------
+# Sound compile_dag fingerprint cache: keyed by exact puzzle params + exact
+# subgraph definitions `(node, (op, a, b))` and stores `(best_trials, best_prog)`.
+# ---------------------------------------------------------------------------
+_COMPILE_CACHE: dict[tuple, tuple[int, list[Instruction]]] = {}
+_COMPILE_CACHE_MAX = 128
+
 
 def _extract_needed_subgraph(
     puzzle: Puzzle, defs: dict[int, tuple[str, int, int]]
@@ -315,12 +322,207 @@ def _hub_cluster_target_order(
     return order
 
 
+def _community_target_order(
+    targets: list[int],
+    seeds: set[int],
+    defs: dict[int, tuple[str, int, int]],
+    height: dict[int, int],
+    n_regs: int = 48,
+    heavy_hub_weight: int = 3,
+) -> list[int]:
+    """
+    Partition targets via Kernighan-Lin recursive min-cut into register-sized communities
+    weighted by >12-bit shared hub lifetimes so heavy shared hubs close before
+    opening the next community (eliminating cross-community rematerialization spills).
+    """
+    if len(targets) <= 4:
+        return _mincut_target_order(targets, seeds, defs, height)
+
+    anc_map = {t: _target_ancestors(t, seeds, defs) for t in targets}
+    w_node: dict[int, int] = {}
+    for t in targets:
+        for u in anc_map[t]:
+            if u not in w_node:
+                w_node[u] = heavy_hub_weight if u.bit_length() > 12 else 1
+
+    max_comm_nodes = max(18, n_regs - 10)
+
+    def _cut_cost(set_a: set[int], set_b: set[int]) -> int:
+        anc_a: set[int] = set()
+        for t in set_a:
+            anc_a.update(anc_map[t])
+        anc_b: set[int] = set()
+        for t in set_b:
+            anc_b.update(anc_map[t])
+        return sum(w_node[u] for u in (anc_a & anc_b))
+
+    def _partition_kl(sub: list[int]) -> list[list[int]]:
+        if len(sub) <= 3:
+            return [sub]
+        union_anc: set[int] = set()
+        for t in sub:
+            union_anc.update(anc_map[t])
+        if len(union_anc) <= max_comm_nodes:
+            return [sub]
+
+        # Seed bisection with two targets having minimum weighted shared overlap (furthest apart)
+        best_pair = (sub[0], sub[1])
+        best_sep = (1 << 60, 0)
+        for i, ta in enumerate(sub):
+            aa = anc_map[ta]
+            for tb in sub[i + 1 :]:
+                ab = anc_map[tb]
+                shared_w = sum(w_node[u] for u in (aa & ab))
+                sep = (shared_w, -abs(len(aa) - len(ab)))
+                if sep < best_sep:
+                    best_sep = sep
+                    best_pair = (ta, tb)
+
+        ta0, tb0 = best_pair
+        part_a: set[int] = {ta0}
+        part_b: set[int] = {tb0}
+        anc_a = set(anc_map[ta0])
+        anc_b = set(anc_map[tb0])
+        max_side = max(1, (len(sub) * 7 + 9) // 10)
+
+        rest = [t for t in sub if t != ta0 and t != tb0]
+        rest.sort(key=lambda t: (-len(anc_map[t]), height.get(t, 0), t))
+        for t in rest:
+            at = anc_map[t]
+            gain_a = sum(w_node[u] for u in (at & anc_a)) - sum(w_node[u] for u in (at & anc_b))
+            if len(part_a) >= max_side:
+                put_a = False
+            elif len(part_b) >= max_side:
+                put_a = True
+            elif gain_a > 0:
+                put_a = True
+            elif gain_a < 0:
+                put_a = False
+            else:
+                put_a = len(part_a) <= len(part_b)
+            if put_a:
+                part_a.add(t)
+                anc_a.update(at)
+            else:
+                part_b.add(t)
+                anc_b.update(at)
+
+        # Kernighan-Lin refinement sweeps (move or pair-swap minimizing weighted cut)
+        min_side = max(1, len(sub) // 4)
+        cur_cut = _cut_cost(part_a, part_b)
+        for _ in range(4):
+            improved = False
+            for t in list(sub):
+                if t in part_a and len(part_a) > min_side:
+                    na, nb = part_a - {t}, part_b | {t}
+                elif t in part_b and len(part_b) > min_side:
+                    na, nb = part_a | {t}, part_b - {t}
+                else:
+                    continue
+                nc = _cut_cost(na, nb)
+                if nc < cur_cut:
+                    part_a, part_b, cur_cut = na, nb, nc
+                    improved = True
+            if not improved:
+                # Try one 1-for-1 KL swap per pass
+                best_sw = None
+                for ua in list(part_a):
+                    for ub in list(part_b):
+                        na = (part_a - {ua}) | {ub}
+                        nb = (part_b - {ub}) | {ua}
+                        nc = _cut_cost(na, nb)
+                        if nc < cur_cut:
+                            cur_cut = nc
+                            best_sw = (na, nb)
+                if best_sw is not None:
+                    part_a, part_b = best_sw
+                    improved = True
+            if not improved:
+                break
+
+        list_a = [t for t in sub if t in part_a]
+        list_b = [t for t in sub if t in part_b]
+        if not list_a or not list_b:
+            return [sub]
+        return _partition_kl(list_a) + _partition_kl(list_b)
+
+    comms = _partition_kl(list(targets))
+    rem_refs: dict[int, int] = defaultdict(int)
+    for t in targets:
+        for u in anc_map[t]:
+            rem_refs[u] += 1
+
+    # Order communities sequentially minimizing newly opened registers minus freed hubs,
+    # keeping target-to-target producer communities before consumer communities.
+    t_set_all = set(targets)
+    comm_idx_of: dict[int, int] = {}
+    for ci, cm in enumerate(comms):
+        for t in cm:
+            comm_idx_of[t] = ci
+    comm_deps: list[set[int]] = [set() for _ in comms]
+    for ci, cm in enumerate(comms):
+        for t in cm:
+            for u in anc_map[t]:
+                if u in t_set_all and u != t and comm_idx_of[u] != ci:
+                    comm_deps[ci].add(comm_idx_of[u])
+
+    done_comms: set[int] = set()
+    covered: set[int] = set()
+    order: list[int] = []
+    rem_cids = set(range(len(comms)))
+
+    while rem_cids:
+        ready_cids = [ci for ci in rem_cids if comm_deps[ci].issubset(done_comms)]
+        if not ready_cids:
+            ready_cids = list(rem_cids)
+
+        def _comm_key(ci: int) -> tuple[int, int, int]:
+            c_anc: set[int] = set()
+            for t in comms[ci]:
+                c_anc.update(anc_map[t])
+            new_n = c_anc - covered
+            open_w = sum(w_node[u] for u in new_n)
+            # Count how many community nodes stay needed AFTER this community
+            in_comm = defaultdict(int)
+            for t in comms[ci]:
+                for u in anc_map[t]:
+                    in_comm[u] += 1
+            freed_w = sum(w_node[u] for u in (c_anc & covered) if rem_refs[u] == in_comm[u])
+            return (open_w - freed_w, len(new_n), min(height.get(t, 0) for t in comms[ci]))
+
+        best_ci = min(ready_cids, key=_comm_key)
+        rem_cids.remove(best_ci)
+        done_comms.add(best_ci)
+
+        # Schedule targets inside best_ci greedily by local min-cut respecting global covered/rem_refs
+        unsch = set(comms[best_ci])
+        while unsch:
+            nxt = min(
+                unsch,
+                key=lambda t: (
+                    sum(w_node[u] for u in (anc_map[t] - covered))
+                    - sum(w_node[u] for u in (anc_map[t] & covered) if rem_refs[u] == 1),
+                    len(anc_map[t] - covered),
+                    height.get(t, 0),
+                    t,
+                ),
+            )
+            order.append(nxt)
+            unsch.remove(nxt)
+            covered.update(anc_map[nxt])
+            for u in anc_map[nxt]:
+                rem_refs[u] -= 1
+
+    return order
+
+
 def _allocate_schedule(
     puzzle: Puzzle,
     schedule: list[int],
     defs: dict[int, tuple[str, int, int]],
     *,
     soft_remat: bool = False,
+    free_dead_seeds: bool = False,
 ) -> list[Instruction]:
     """
     Allocate `schedule` onto `puzzle.registers` registers cleanly.
@@ -342,8 +544,9 @@ def _allocate_schedule(
             use_positions[b].append(idx)
 
     # Compute seed transitive liveness (seed_last_needed[s]):
-    # A seed is safe to overwrite ONLY after every scheduled node that transitively
-    # depends on it has finished (in case an intermediate ever rematerializes).
+    # Conservative mode keeps a seed alive until its transitive cone finishes so any
+    # intermediate can rematerialize; `free_dead_seeds=True` frees seeds at direct `last_use`
+    # while barring eviction/remat paths needing an already-freed seed.
     seed_deps: dict[int, frozenset[int]] = {s: frozenset([s]) for s in seeds}
     for v in schedule:
         _, a, b = defs[v]
@@ -369,60 +572,90 @@ def _allocate_schedule(
 
     instructions: list[Instruction] = []
 
+    # Precompute node expiration indices once per schedule pass to avoid per-node lookups.
+    death_step: dict[int, int] = {
+        lv: (last_use.get(lv, -1) if (lv in seeds and free_dead_seeds) else (seed_last_needed.get(lv, -1) if lv in seeds else last_use.get(lv, -1)))
+        for lv in defs
+    }
+    for lv in seeds:
+        death_step[lv] = last_use.get(lv, -1) if free_dead_seeds else seed_last_needed.get(lv, -1)
+    death_get = death_step.get
+
     def is_dead(lv: int, step_idx: int, protect: set[int]) -> bool:
         if lv in protect:
             return False
-        if lv in seeds:
-            return seed_last_needed.get(lv, -1) < step_idx
-        return last_use.get(lv, -1) < step_idx
-
-    def can_remat(lv: int, live_vals: set[int], vis: set[int]) -> bool:
-        if lv in live_vals:
-            return True
-        if lv in seeds or lv in vis:
-            return False
-        vis.add(lv)
-        _, pa, pb = defs[lv]
-        return can_remat(pa, live_vals, vis) and can_remat(pb, live_vals, vis)
-
-    def remat_cost_live(v: int, live_set: set[int], vis: set[int]) -> int:
-        if v in live_set or v in vis:
-            return 0
-        if v in seeds:
-            return 999
-        vis.add(v)
-        _, pa, pb = defs[v]
-        return 1 + remat_cost_live(pa, live_set, vis) + remat_cost_live(pb, live_set, vis)
+        return death_get(lv, -1) < step_idx
 
     def alloc_reg(step_idx: int, protect: set[int]) -> int:
-        for lv in list(val_to_reg.keys()):
-            if is_dead(lv, step_idx, protect):
+        dead_lvs = [
+            lv for lv in val_to_reg
+            if lv not in protect and death_get(lv, -1) < step_idx
+        ]
+        if dead_lvs:
+            for lv in dead_lvs:
                 r = val_to_reg.pop(lv)
                 del reg_to_val[r]
                 free_regs.append(r)
         if free_regs:
             return free_regs.pop()
 
-        # Must evict one live rematerializable value
-        live_vals = set(val_to_reg.keys())
-        best_lv = None
-        best_score = -1.0
+        # Must evict one live rematerializable value; sort by optimistic upper bound first.
+        cands: list[tuple[float, int, float, int]] = []
         for lv in val_to_reg:
             if lv in protect:
                 continue
             if lv in seeds and seed_last_needed.get(lv, -1) >= step_idx:
                 continue
-            # Ensure lv is actually rematerializable from remaining live values (excluding lv)
-            if not can_remat(lv, live_vals - {lv}, set()):
+            up = use_positions.get(lv)
+            if up:
+                p0 = bisect.bisect_right(up, step_idx)
+                rem_uses = len(up) - p0
+                if rem_uses < 1:
+                    rem_uses = 1
+                nxt = up[p0] if p0 < len(up) else 10**9
+            else:
+                rem_uses = 1
+                nxt = 10**9
+            rem_factor = (1.0 + 0.15 * (rem_uses - 1)) if soft_remat else float(rem_uses)
+            upper_sc = (nxt - step_idx) / rem_factor
+            cands.append((upper_sc, nxt, rem_factor, lv))
+
+        cands.sort(key=lambda it: it[0], reverse=True)
+        best_lv = None
+        best_score = -1.0
+        for upper_sc, nxt, rem_factor, lv in cands:
+            if upper_sc <= best_score:
+                break
+            max_rc = int(upper_sc / best_score + 1e-6) if best_score > 0.0 else 1_000_000_000
+            if max_rc < 1:
+                break
+            # Iterative remat check + future-death-aware cost weighting
+            seen = {lv}
+            rc = 1
+            dying_pen = 0.0
+            ok = True
+            _, pa0, pb0 = defs[lv]
+            stk = [pb0, pa0]
+            while stk:
+                u = stk.pop()
+                if u != lv and u in val_to_reg:
+                    if u not in seeds and death_get(u, 10**9) < nxt:
+                        dying_pen += 0.65
+                    continue
+                if u in seeds or u in seen:
+                    ok = False
+                    break
+                seen.add(u)
+                rc += 1
+                if rc > max_rc:
+                    ok = False
+                    break
+                _, pa, pb = defs[u]
+                stk.append(pb)
+                stk.append(pa)
+            if not ok:
                 continue
-            nxt = 10**9
-            up = use_positions.get(lv, [])
-            p0 = bisect.bisect_right(up, step_idx)
-            rem_uses = max(1, len(up) - p0)
-            if p0 < len(up):
-                nxt = up[p0]
-            rc = remat_cost_live(lv, live_vals - {lv}, set())
-            denom = max(1.0, rc * (1.0 + 0.15 * (rem_uses - 1)) if soft_remat else rc * rem_uses)
+            denom = max(1.0, (float(rc) + dying_pen) * rem_factor)
             sc = (nxt - step_idx) / denom
             if sc > best_score:
                 best_score = sc
@@ -477,11 +710,11 @@ def _allocate_schedule(
 
         # In-place overwrite if operand dies at this exact step (and isn't needed for seed deps)
         dst = None
-        if a != v and (a not in seeds or seed_last_needed.get(a, -1) <= idx) and last_use.get(a, -1) <= idx:
+        if a != v and (a not in seeds or free_dead_seeds or seed_last_needed.get(a, -1) <= idx) and last_use.get(a, -1) <= idx:
             dst = ra
             del val_to_reg[a]
             del reg_to_val[ra]
-        elif b != v and (b not in seeds or seed_last_needed.get(b, -1) <= idx) and last_use.get(b, -1) <= idx:
+        elif b != v and (b not in seeds or free_dead_seeds or seed_last_needed.get(b, -1) <= idx) and last_use.get(b, -1) <= idx:
             dst = rb
             del val_to_reg[b]
             del reg_to_val[rb]
@@ -755,15 +988,135 @@ def _emergency_compile(
     return instructions
 
 
+def _partition_targets_by_live_budget(
+    targets: list[int],
+    seeds: set[int],
+    defs: dict[int, tuple[str, int, int]],
+    metric: dict[int, int],
+) -> list[list[int]]:
+    """
+    P3a Kernighan-Lin bipartite community target ordering:
+    Recursively bisects `targets` minimizing shared cross-cut intermediate hub weight
+    (bit_length + cone sharing) so each partition compiles with <=48 live registers.
+    """
+    if len(targets) <= 4:
+        return [list(targets)]
+
+    ancs: dict[int, set[int]] = {}
+    for t in targets:
+        vis: set[int] = set()
+        stk = [t]
+        while stk:
+            u = stk.pop()
+            if u in vis or u in seeds or u not in defs:
+                continue
+            vis.add(u)
+            _, ca, cb = defs[u]
+            stk.append(ca)
+            stk.append(cb)
+        ancs[t] = vis
+
+    def _kl_bisect(grp: list[int]) -> tuple[list[int], list[int]]:
+        if len(grp) <= 3:
+            return grp, []
+        # Deterministic heavy-cone furthest seed pair as anchors
+        g_set = set(grp)
+        t_a = max(grp, key=lambda x: (metric.get(x, 0), len(ancs[x]), x))
+        t_b = min(
+            (x for x in grp if x != t_a),
+            key=lambda x: (len(ancs[x] & ancs[t_a]), -len(ancs[x]), x),
+        )
+        left: list[int] = [t_a]
+        right: list[int] = [t_b]
+        u_l = set(ancs[t_a])
+        u_r = set(ancs[t_b])
+        rem = sorted((x for x in grp if x != t_a and x != t_b), key=lambda x: (-len(ancs[x]), x))
+        for x in rem:
+            ax = ancs[x]
+            if len(left) * 3 > len(grp) * 2:
+                right.append(x)
+                u_r.update(ax)
+            elif len(right) * 3 > len(grp) * 2:
+                left.append(x)
+                u_l.update(ax)
+            else:
+                gl = sum(h.bit_length() for h in (ax & u_l))
+                gr = sum(h.bit_length() for h in (ax & u_r))
+                if gl >= gr:
+                    left.append(x)
+                    u_l.update(ax)
+                else:
+                    right.append(x)
+                    u_r.update(ax)
+
+        # Pairwise KL swaps minimizing cross-partition hub bit-weight
+        def _cut_cost(la: set[int], rb: set[int]) -> int:
+            ua: set[int] = set()
+            for x in la:
+                ua.update(ancs[x])
+            ub: set[int] = set()
+            for x in rb:
+                ub.update(ancs[x])
+            return sum(h.bit_length() for h in (ua & ub))
+
+        la_s, rb_s = set(left), set(right)
+        best_c = _cut_cost(la_s, rb_s)
+        for _ in range(min(12, len(grp))):
+            best_sw = None
+            for xa in list(la_s):
+                if xa not in g_set:
+                    continue
+                for xb in list(rb_s):
+                    la_s.remove(xa); rb_s.add(xa)
+                    rb_s.remove(xb); la_s.add(xb)
+                    c_try = _cut_cost(la_s, rb_s)
+                    if c_try < best_c:
+                        best_c = c_try
+                        best_sw = (xa, xb)
+                    rb_s.remove(xa); la_s.add(xa)
+                    la_s.remove(xb); rb_s.add(xb)
+            if best_sw is None:
+                break
+            xa, xb = best_sw
+            la_s.remove(xa); rb_s.add(xa)
+            rb_s.remove(xb); la_s.add(xb)
+        out_l = sorted(la_s, key=lambda x: (metric.get(x, 0), len(ancs[x]), x))
+        out_r = sorted(rb_s, key=lambda x: (metric.get(x, 0), len(ancs[x]), x))
+        return out_l, out_r
+
+    p0, p1 = _kl_bisect(list(targets))
+    orders: list[list[int]] = []
+    if p0 and p1:
+        orders.append(p0 + p1)
+        orders.append(p1 + p0)
+        if len(targets) >= 12:
+            p0a, p0b = _kl_bisect(p0)
+            p1a, p1b = _kl_bisect(p1)
+            merged_4 = [g for g in (p0a, p0b, p1a, p1b) if g]
+            if len(merged_4) >= 3:
+                orders.append([x for g in merged_4 for x in g])
+    else:
+        orders.append(list(targets))
+    return orders
+
+
 def compile_dag(
-    puzzle: Puzzle, defs: dict[int, tuple[str, int, int]], *, n_trials: int = 48
+    puzzle: Puzzle,
+    defs: dict[int, tuple[str, int, int]],
+    *,
+    n_trials: int = 48,
+    max_time_s: float | None = None,
 ) -> list[Instruction]:
     """
     Compile an acyclic value DAG `defs` covering all `puzzle.targets` into
     valid 48-register `Instruction`s, minimizing register spills via Min-Cut,
     Sethi-Ullman / Subtree-Affinity ordering, min-live Kahn scheduling, and
-    local permutation hill-climbing.
+    local permutation hill-climbing within optional `max_time_s`.
     """
+    t_comp0 = time.monotonic()
+    comp_dl = (t_comp0 + float(max_time_s)) if max_time_s is not None else None
+    fast_screen = (int(n_trials) <= 24)
+
     seeds = set(puzzle.seeds)
     targets = sorted(set(puzzle.targets) - seeds)
     if not targets:
@@ -772,18 +1125,48 @@ def compile_dag(
     needed = _extract_needed_subgraph(puzzle, defs)
     if not needed:
         return []
+
+    optimal_len = len(needed)
+    _puz_sig = (tuple(puzzle.seeds), tuple(targets), puzzle.value_limit, puzzle.registers)
+    _edges_sig = frozenset((k, defs[k]) for k in needed)
+    _cache_key = (_puz_sig, _edges_sig)
+    _cached = _COMPILE_CACHE.get(_cache_key)
+    if _cached is not None:
+        _c_trials, _c_prog = _cached
+        if _c_trials >= n_trials or len(_c_prog) == optimal_len:
+            return list(_c_prog)
+
     height = _compute_heights(needed, seeds, defs)
     ershov = _compute_ershov(needed, seeds, defs)
 
-    target_orders = [
-        _mincut_target_order(targets, seeds, defs, height),
-        _hub_cluster_target_order(targets, seeds, defs, ershov),
-        _affinity_target_order(targets, seeds, defs, height),
-        sorted(targets, key=lambda x: (ershov.get(x, 1), height.get(x, 0), x)),
-        sorted(targets, key=lambda x: (height.get(x, 0), x)),
-        sorted(targets, key=lambda x: (x.bit_length(), x)),
-        sorted(targets, key=lambda x: (-height.get(x, 0), x)),
-    ]
+    kl_orders: list[list[int]] = []
+    if fast_screen:
+        raw_orders = [
+            _mincut_target_order(targets, seeds, defs, height),
+            _community_target_order(targets, seeds, defs, height, n_regs=puzzle.registers, heavy_hub_weight=3),
+            sorted(targets, key=lambda x: (ershov.get(x, 1), height.get(x, 0), x)),
+        ]
+    else:
+        kl_orders = _partition_targets_by_live_budget(targets, seeds, defs, ershov)
+        raw_orders = [
+            _mincut_target_order(targets, seeds, defs, height),
+            _community_target_order(targets, seeds, defs, height, n_regs=puzzle.registers, heavy_hub_weight=3),
+            _community_target_order(targets, seeds, defs, height, n_regs=puzzle.registers, heavy_hub_weight=1),
+            _hub_cluster_target_order(targets, seeds, defs, ershov),
+            _affinity_target_order(targets, seeds, defs, height),
+            *kl_orders,
+            sorted(targets, key=lambda x: (ershov.get(x, 1), height.get(x, 0), x)),
+            sorted(targets, key=lambda x: (height.get(x, 0), x)),
+            sorted(targets, key=lambda x: (x.bit_length(), x)),
+            sorted(targets, key=lambda x: (-height.get(x, 0), x)),
+        ]
+    seen_ord_t: set[tuple[int, ...]] = set()
+    target_orders: list[list[int]] = []
+    for _ro in raw_orders:
+        _kt = tuple(_ro)
+        if _kt not in seen_ord_t:
+            seen_ord_t.add(_kt)
+            target_orders.append(_ro)
 
     best_prog: list[Instruction] | None = None
     best_order: list[int] = target_orders[0]
@@ -791,7 +1174,6 @@ def compile_dag(
     best_sched: list[int] | None = None
     top_scheds: list[list[int]] = []
     seen_scheds: set[tuple[int, ...]] = set()
-    optimal_len = len(needed)
 
     def try_schedule(
         sched: list[int], order_ref: list[int] | None = None, metric_ref: dict[int, int] | None = None
@@ -823,10 +1205,19 @@ def compile_dag(
         sched = _schedule_dfs(order, seeds, defs, m, lighter_first_on_tie=flip_tie)
         return try_schedule(sched, order, m)
 
+    def _past_comp_dl() -> bool:
+        return comp_dl is not None and best_prog is not None and time.monotonic() >= comp_dl
+
     for order in target_orders:
-        for m_eval in (ershov, height):
+        if _past_comp_dl():
+            break
+        for m_eval in ((ershov,) if fast_screen else (ershov, height)):
+            if _past_comp_dl():
+                break
             try_order(order, flip_tie=False, metric=m_eval)
             if best_prog is not None and len(best_prog) == optimal_len:
+                break
+            if _past_comp_dl():
                 break
             try_order(order, flip_tie=True, metric=m_eval)
             if best_prog is not None and len(best_prog) == optimal_len:
@@ -834,13 +1225,20 @@ def compile_dag(
         if best_prog is not None and len(best_prog) == optimal_len:
             break
 
-    if best_prog is None or len(best_prog) > optimal_len:
+    if (best_prog is None or len(best_prog) > optimal_len) and not _past_comp_dl():
         try_schedule(_schedule_min_live(needed, defs, height))
-    if best_prog is None or len(best_prog) > optimal_len:
+    if (best_prog is None or len(best_prog) > optimal_len) and (not fast_screen or best_prog is None) and not _past_comp_dl():
+        cur_sp = (len(best_prog) - optimal_len) if best_prog is not None else 99
+        bw_live = (12 if fast_screen else 24) if (cur_sp >= 4 and optimal_len <= 440) else (8 if fast_screen else 16)
+        n_keep_b = (3 if fast_screen else 6) if cur_sp >= 4 else (2 if fast_screen else 4)
         for pf in (False, True):
+            if _past_comp_dl():
+                break
             for b_sched in _schedule_min_live_beam(
-                needed, defs, height, ershov, seeds, puzzle.registers, beam_w=10, pressure_first=pf
-            )[:3]:
+                needed, defs, height, ershov, seeds, puzzle.registers, beam_w=bw_live, pressure_first=pf
+            )[:n_keep_b]:
+                if _past_comp_dl():
+                    break
                 try_schedule(b_sched)
                 if best_prog is not None and len(best_prog) == optimal_len:
                     break
@@ -848,7 +1246,8 @@ def compile_dag(
                 break
 
     # Fast flat-array liveness Simulated Annealing pre-search + exact-allocator hill-climbing
-    if best_prog is not None and len(best_prog) > optimal_len and len(targets) > 2 and n_trials > 0:
+    sa_pool: list[tuple[list[int], dict[int, int]]] = []
+    if best_prog is not None and len(best_prog) > optimal_len and len(targets) > 2 and n_trials > 0 and not _past_comp_dl():
         nodes_l = sorted(needed)
         n_l = len(nodes_l)
         idx_l = {v: i for i, v in enumerate(nodes_l)}
@@ -885,7 +1284,7 @@ def compile_dag(
             dfs_pair_cache[mid_k] = (c0, c1)
             return c0, c1
 
-        def _fast_pressure(ord_i: list[int], c0: list[int], c1: list[int]) -> tuple[int, int, int]:
+        def _fast_pressure(ord_i: list[int], c0: list[int], c1: list[int]) -> tuple[int, int, int, int]:
             vis = bytearray(n_l)
             sc_i: list[int] = []
             app = sc_i.append
@@ -919,6 +1318,8 @@ def compile_dag(
             cur = n_seeds_base
             ov_sum = 0
             ov_steps = 0
+            warm_sum = 0
+            soft_cap = max(2, n_regs - 4)
             max_l = cur
             for st_i, u_i in enumerate(sc_i):
                 a_i = pa_l[u_i]
@@ -932,30 +1333,64 @@ def compile_dag(
                 if peak_st > n_regs:
                     ov_steps += 1
                     ov_sum += peak_st - n_regs
+                elif peak_st > soft_cap:
+                    warm_sum += peak_st - soft_cap
                 cur = cur + 1 - dead - (1 if init_out_l[u_i] == 0 else 0)
-            return (ov_sum, ov_steps, max_l)
+            return (ov_sum, ov_steps, max_l, warm_sum)
 
         rng = random.Random(42)
         t_sa = time.monotonic()
         init_spills = len(best_prog) - optimal_len
-        sa_budget = 0.85 if init_spills >= 14 else (0.55 if init_spills >= 5 else 0.25)
-        start_configs: list[tuple[list[int], dict[int, int], float]] = [
-            (list(best_order), best_metric, sa_budget * (0.65 if init_spills >= 8 and len(target_orders) > 1 else 1.0))
+        if fast_screen:
+            eff_trials = max(1, int(n_trials))
+            sa_safety_limit = min(0.28, max(0.05, eff_trials * 0.012))
+            sa_steps_main = min(320, max(64, eff_trials * 12))
+            max_sa_cfgs = 2
+            pool_eval_k = 6
+        else:
+            eff_trials = max(n_trials, 192 if init_spills >= 6 else (144 if init_spills >= 3 else 112)) if (init_spills > 0 and optimal_len <= 640) else n_trials
+            sa_safety_limit = 2.4 if init_spills >= 12 else (1.6 if init_spills >= 4 else 0.9)
+            sa_steps_main = min(1400, max(320, eff_trials * (10 if init_spills >= 8 else 8)))
+            max_sa_cfgs = 4
+            pool_eval_k = 14
+        if comp_dl is not None:
+            sa_safety_limit = min(sa_safety_limit, max(0.03, (comp_dl - t_sa) * 0.35))
+        alt_m = height if best_metric is ershov else ershov
+        start_configs: list[tuple[list[int], dict[int, int], float, int]] = [
+            (
+                list(best_order),
+                best_metric,
+                sa_safety_limit,
+                sa_steps_main,
+            )
         ]
-        if init_spills >= 8 and len(target_orders) > 1:
-            start_configs.append((list(target_orders[1]), ershov, sa_budget * 0.35))
+        seen_start_k: set[tuple[int, ...]] = {tuple(best_order)}
+        extra_starts: list[tuple[list[int], dict[int, int]]] = []
+        if init_spills >= 4 and max_sa_cfgs > 1:
+            if len(target_orders) > 1:
+                extra_starts.append((target_orders[1], ershov))
+            if kl_orders:
+                extra_starts.append((kl_orders[0], alt_m))
+            if len(target_orders) > 3:
+                extra_starts.append((target_orders[min(3, len(target_orders) - 1)], height))
+        for e_ord, e_met in extra_starts:
+            ek = tuple(e_ord)
+            if ek not in seen_start_k and len(start_configs) < max_sa_cfgs:
+                seen_start_k.add(ek)
+                start_configs.append((list(e_ord), e_met, sa_safety_limit * 0.5, min(600, max(120, eff_trials * 4))))
 
-        sa_pool: list[tuple[list[int], dict[int, int]]] = []
         seen_o: set[tuple[int, ...]] = set()
-        for start_ord, eval_m, cfg_bud in start_configs:
+        for start_ord, eval_m, cfg_bud, max_sa_steps in start_configs:
             t_cfg = time.monotonic()
+            if comp_dl is not None and t_cfg >= comp_dl:
+                break
             c0_m, c1_m = _get_dfs_pair(eval_m)
             cur_i = [idx_l[t] for t in start_ord]
             cur_p = _fast_pressure(cur_i, c0_m, c1_m)
             best_p = cur_p
-            max_sa_steps = min(1400, max(300, n_trials * 12))
             for st_sa in range(max_sa_steps):
-                if (time.monotonic() - t_cfg) > cfg_bud or (time.monotonic() - t_sa) > sa_budget:
+                now_sa = time.monotonic()
+                if (now_sa - t_cfg) > cfg_bud or (now_sa - t_sa) > sa_safety_limit or (comp_dl is not None and now_sa >= comp_dl):
                     break
                 cand_i = list(cur_i)
                 mv = st_sa & 3
@@ -989,20 +1424,33 @@ def compile_dag(
                             seen_o.add(t_k)
                             sa_pool.append(([nodes_l[ui] for ui in cand_i], eval_m))
 
-        for sa_o, eval_m in sa_pool[-10:]:
+        for sa_o, eval_m in sa_pool[-pool_eval_k:]:
+            if _past_comp_dl():
+                break
             try_order(sa_o, flip_tie=False, metric=eval_m)
-            if len(best_prog) == optimal_len:
+            if len(best_prog) == optimal_len or _past_comp_dl():
                 break
             try_order(sa_o, flip_tie=True, metric=eval_m)
             if len(best_prog) == optimal_len:
                 break
 
-    if best_prog is not None and len(best_prog) > optimal_len and len(targets) > 2 and n_trials > 0:
+    if best_prog is not None and len(best_prog) > optimal_len and len(targets) > 2 and n_trials > 0 and not _past_comp_dl():
         rng = random.Random(42)
         t_start = time.monotonic()
         cur_order = list(best_order)
-        for trial in range(n_trials):
-            if (time.monotonic() - t_start) > 0.65:
+        sp_now = len(best_prog) - optimal_len
+        if fast_screen:
+            hill_trials = min(max(1, int(n_trials)), 20)
+            hill_tlim = min(0.24, max(0.05, int(n_trials) * 0.010))
+        else:
+            hill_trials = max(n_trials, 192 if sp_now >= 6 else (144 if sp_now >= 3 else 96)) if optimal_len <= 640 else n_trials
+            hill_tlim = 3.5 if sp_now >= 6 else 3.0
+        if comp_dl is not None:
+            hill_tlim = min(hill_tlim, max(0.03, comp_dl - t_start))
+        alt_metric_h = height if best_metric is ershov else ershov
+        for trial in range(hill_trials):
+            now_h = time.monotonic()
+            if (now_h - t_start) > hill_tlim or (comp_dl is not None and now_h >= comp_dl):
                 break
             cand_order = list(cur_order)
             if trial % 4 == 0:
@@ -1026,13 +1474,30 @@ def compile_dag(
                     j = rng.randrange(len(cand_order) + 1)
                     cand_order[j:j] = blk
 
-            if try_order(cand_order, flip_tie=(trial % 2 == 1), metric=best_metric):
+            ev_m = alt_metric_h if (sp_now >= 4 and trial % 8 == 7) else best_metric
+            if try_order(cand_order, flip_tie=(trial % 2 == 1), metric=ev_m):
                 cur_order = list(cand_order)
+                sp_now = len(best_prog) - optimal_len
                 if len(best_prog) == optimal_len:
                     break
 
-    if best_prog is not None and len(best_prog) > optimal_len:
-        for sc_try in reversed(top_scheds[-4:]):
+    if best_prog is not None and len(best_prog) > optimal_len and not _past_comp_dl():
+        cand_sr = list(reversed(top_scheds[-8:]))
+        seen_sr = {tuple(s) for s in cand_sr}
+        sr_src_ords = [(o, ershov) for o in target_orders[:5]] + [(o, m) for o, m in (sa_pool[-4:] if len(targets) > 2 and n_trials > 0 else [])]
+        for sr_ord, sr_m in sr_src_ords:
+            if _past_comp_dl():
+                break
+            sc_try = _schedule_dfs(sr_ord, seeds, defs, sr_m, lighter_first_on_tie=False)
+            if tuple(sc_try) not in seen_sr:
+                seen_sr.add(tuple(sc_try))
+                cand_sr.append(sc_try)
+        sc_mlive = _schedule_min_live(needed, defs, height)
+        if tuple(sc_mlive) not in seen_sr:
+            cand_sr.append(sc_mlive)
+        for sc_try in cand_sr:
+            if _past_comp_dl():
+                break
             try:
                 p_sr = _allocate_schedule(puzzle, sc_try, defs, soft_remat=True)
                 if len(p_sr) < len(best_prog):
@@ -1040,6 +1505,33 @@ def compile_dag(
             except RuntimeError:
                 pass
 
+    if best_prog is not None and len(best_prog) > optimal_len and seeds and not _past_comp_dl():
+        fd_cands: list[list[int]] = []
+        if best_sched is not None:
+            fd_cands.append(best_sched)
+        for sc_t in reversed(top_scheds[-4:]):
+            if sc_t not in fd_cands:
+                fd_cands.append(sc_t)
+        for sc_fd in fd_cands:
+            if _past_comp_dl() or len(best_prog) == optimal_len:
+                break
+            for sr_flag in (False, True):
+                try:
+                    p_fd = _allocate_schedule(puzzle, sc_fd, defs, soft_remat=sr_flag, free_dead_seeds=True)
+                    if len(p_fd) < len(best_prog):
+                        best_prog = p_fd
+                        best_sched = sc_fd
+                except RuntimeError:
+                    pass
+
     if best_prog is None:
-        return _emergency_compile(puzzle, defs, height)
+        best_prog = _emergency_compile(puzzle, defs, height)
+    if len(_COMPILE_CACHE) >= _COMPILE_CACHE_MAX:
+        _COMPILE_CACHE.pop(next(iter(_COMPILE_CACHE)))
+    _eff_cache_tr = (min(n_trials, 16) if (comp_dl is not None and time.monotonic() >= comp_dl and n_trials > 16) else n_trials)
+    _prev_c = _COMPILE_CACHE.get(_cache_key)
+    if _prev_c is None or len(best_prog) < len(_prev_c[1]) or (len(best_prog) == len(_prev_c[1]) and _eff_cache_tr > _prev_c[0]):
+        _COMPILE_CACHE[_cache_key] = (_eff_cache_tr, list(best_prog))
+    elif _prev_c is not None and len(best_prog) > len(_prev_c[1]):
+        return list(_prev_c[1])
     return best_prog
