@@ -3002,6 +3002,210 @@ def test_gpu_arch_finalization_fixes_y_costs_oom_and_rpc_timeout():
             sys.modules["cupy"] = orig_cp
 
 
+def test_global_bellman_ford_extremes_antisaddle_and_bfs_saturation():
+    """Verify global hypergraph Bellman-Ford, extremes bridges, wave-1 anti-saddle VRAM scaling, and C++ BFS hub saturation."""
+    import ctypes
+    import os
+    import shutil
+    import subprocess
+    import tempfile
+    import numpy as np
+    import src.mitm2_engine as m2
+    from src.utils import Puzzle, Instruction
+
+    # 1. Hypergraph Bellman-Ford beats FIFO BFS on detour-before-shortcut hypergraph and optimizes Steiner sharing
+    seeds_bf = {2, 3}
+    vl_bf = 10_000
+    detour_and_shared = {
+        ("+", 2, 2, 4),
+        ("+", 4, 2, 6),       # suboptimal path to 6 (cost 2 vs 2*3 cost 1)
+        ("*", 2, 3, 6),       # optimal path to 6 (cost 1)
+        ("*", 4, 4, 16),
+        ("*", 16, 2, 32),
+        ("+", 32, 4, 36),     # long 4-op path to 36
+        ("*", 6, 6, 36),      # optimal 2-op path to 36
+        ("*", 36, 3, 108),
+        ("*", 36, 2, 72),
+    }
+    r_sh, d_sh, sc_sh = m2._hypergraph_bellman_ford_defs(
+        detour_and_shared, seeds_bf, [36, 72, 108], vl_bf, mode="shortest",
+    )
+    assert {36, 72, 108}.issubset(r_sh)
+    assert d_sh[6] == ("*", 2, 3) and d_sh[36] == ("*", 6, 6)
+    assert int(sc_sh[36]) == 2 and int(sc_sh[72]) == 3 and int(sc_sh[108]) == 3
+    _, d_st, _ = m2._hypergraph_bellman_ford_defs(
+        detour_and_shared, seeds_bf, [36, 72, 108], vl_bf, mode="steiner", share_weights={6: 3.0, 36: 3.0},
+    )
+    assert d_st[36] == ("*", 6, 6) and d_st[108] == ("*", 36, 3)
+
+    # 2. Dual-T4 Wave-1 Anti-Saddle Extremes basis & full >=160M wave-1 saturation on 52-bit puzzles
+    p_ex = Puzzle("ex_bf", [2, 3], [101, 203, 101 * 512 + 3], (1 << 52) - 1, registers=12)
+    seed_valid = [
+        Instruction("*", 0, 1, 2),   # r2 = 6
+        Instruction("*", 2, 2, 3),   # r3 = 36
+        Instruction("+", 3, 3, 4),   # r4 = 72
+        Instruction("+", 4, 3, 5),   # r5 = 108
+        Instruction("-", 5, 2, 6),   # r6 = 102
+        Instruction("-", 6, 0, 7),   # r7 = 100
+        Instruction("+", 7, 1, 8),   # r8 = 103
+        Instruction("-", 8, 0, 9),   # r9 = 101 (t0)
+        Instruction("+", 9, 6, 10),  # r10 = 203 (t1)
+        Instruction("*", 9, 3, 11),  # r11 = 3636
+        Instruction("*", 11, 2, 2),  # r2 = 21816
+        Instruction("+", 2, 2, 3),   # r3 = 43632
+        Instruction("+", 3, 11, 4),  # r4 = 47268
+        Instruction("+", 4, 11, 5),  # r5 = 50904
+        Instruction("+", 5, 9, 6),   # r6 = 51005
+        Instruction("+", 6, 9, 7),   # r7 = 51106
+        Instruction("+", 7, 9, 8),   # r8 = 51207
+        Instruction("+", 8, 9, 10),  # r10 = 51308
+        Instruction("+", 10, 9, 11), # r11 = 51409
+        Instruction("+", 11, 9, 2),  # r2 = 51510
+        Instruction("+", 2, 9, 3),   # r3 = 51611
+        Instruction("+", 3, 9, 4),   # r4 = 51712
+        Instruction("+", 4, 1, 5),   # r5 = 51715 (t2)
+    ]
+    seen_wave_calls = []
+    orig_has = m2.has_gpu_mitm
+    orig_probe = m2._gpu_probe_queries
+    orig_lat = m2.probe_persistent_gpu1_lattice
+
+    def _spy_wave_probe(base_vals, target_queries, vl, **kwargs):
+        seen_wave_calls.append((
+            kwargs.get("max_s2"),
+            list(base_vals),
+            list(kwargs.get("alt_base_vals") or []),
+            dict(kwargs.get("base_costs") or {}),
+        ))
+        out_hubs = kwargs.get("out_hubs")
+        if out_hubs is not None:
+            out_hubs.append(512)
+        return {
+            512: (3, [("+", 2, 2, 4), ("*", 4, 4, 16), ("*", 16, 16, 256), ("+", 256, 256, 512)]),
+        }
+
+    try:
+        m2.has_gpu_mitm = lambda: True
+        m2._gpu_probe_queries = _spy_wave_probe
+        m2.probe_persistent_gpu1_lattice = lambda *a, **kw: 0
+        opt_ex = m2.gpu_native_solve_puzzle(
+            p_ex,
+            seed_prog=seed_valid,
+            max_s2=192_000_000,
+            wave0_cap=128_000_000,
+            wave_max_cap=192_000_000,
+            max_saddle_cuts=1,
+            sa_time=0.0,
+            compile_trials=16,
+            cpsat_workers=1,
+            multi_gpu=True,
+        )
+        assert verify_program(p_ex, opt_ex).valid
+        assert len(seen_wave_calls) >= 2
+        assert seen_wave_calls[1][0] >= 160_000_000
+        assert 512 in seen_wave_calls[0][1] or 512 in seen_wave_calls[1][2]
+    finally:
+        m2.has_gpu_mitm = orig_has
+        m2._gpu_probe_queries = orig_probe
+        m2.probe_persistent_gpu1_lattice = orig_lat
+
+    # 3. Verify C++ CUDA `k_bfs_expand` expands mixed-cost seeded hubs cleanly past pure-seed L1 limit
+    gxx = shutil.which("g++")
+    if gxx is not None:
+        harness = r"""
+#include <stdint.h>
+#define __global__
+#define __device__
+#define __forceinline__ inline
+#define __restrict__
+struct dim3_s { unsigned int x; } blockIdx{0}, threadIdx{0};
+struct dim3_b { unsigned int x; } blockDim{256};
+static inline unsigned long long atomicCAS(unsigned long long* addr, unsigned long long cmp, unsigned long long val) {
+    unsigned long long old = *addr;
+    if (old == cmp) *addr = val;
+    return old;
+}
+static inline unsigned long long atomicMin(unsigned long long* addr, unsigned long long val) {
+    unsigned long long old = *addr;
+    if (val < old) *addr = val;
+    return old;
+}
+static inline unsigned int atomicAdd(unsigned int* addr, unsigned int val) {
+    unsigned int old = *addr;
+    *addr = old + val;
+    return old;
+}
+""" + m2._CUDA_MITM_SRC + r"""
+extern "C" int run_bfs_sat_test(
+    const unsigned long long* s0_v, const unsigned char* s0_c, unsigned int n0,
+    unsigned long long vl, unsigned long long* dict_v, unsigned long long* dict_m,
+    unsigned long long* ht, unsigned long long ht_mask,
+    unsigned int* out_l1, unsigned int* out_l2
+) {
+    for (unsigned int i = 0; i < n0; ++i) {
+        dict_v[i] = s0_v[i];
+        dict_m[i] = (0xFFFFFFFULL << 36) | (0xFFFFFFFULL << 8) | (3ULL << 6) | (unsigned long long)(s0_c[i] & 0x3F);
+    }
+    for (unsigned int i = 0; i < n0; ++i) {
+        blockIdx.x = 0; threadIdx.x = i;
+        k_ht_insert(s0_v, s0_c, n0, ht, ht_mask, 3U);
+    }
+    unsigned int d_cnt = n0;
+    unsigned long long tot1 = (unsigned long long)n0 * n0;
+    for (unsigned long long t = 0; t < tot1; ++t) {
+        blockIdx.x = (unsigned int)(t / 256ULL); threadIdx.x = (unsigned int)(t % 256ULL);
+        k_bfs_expand(dict_v, dict_m, &d_cnt, 50000U, 60000U, 0U, n0, 1U, 0U, 0U, n0, 1U, 1U, 1U, vl, ht, ht_mask, 3U);
+    }
+    *out_l1 = d_cnt;
+    for (unsigned long long t = 0; t < tot1; ++t) {
+        blockIdx.x = (unsigned int)(t / 256ULL); threadIdx.x = (unsigned int)(t % 256ULL);
+        k_bfs_expand(dict_v, dict_m, &d_cnt, 50000U, 60000U, 0U, n0, 1U, 0U, 0U, n0, 1U, 10U, 1U, vl, ht, ht_mask, 3U);
+    }
+    unsigned int hub_e = d_cnt;
+    unsigned long long tot2 = (unsigned long long)(hub_e - n0) * n0;
+    for (unsigned long long t = 0; t < tot2; ++t) {
+        blockIdx.x = (unsigned int)(t / 256ULL); threadIdx.x = (unsigned int)(t % 256ULL);
+        k_bfs_expand(dict_v, dict_m, &d_cnt, 50000U, 60000U, n0, hub_e - n0, 1U, 0U, 0U, n0, 0U, 12U, 1U, vl, ht, ht_mask, 3U);
+    }
+    *out_l2 = d_cnt;
+    return 0;
+}
+"""
+        tmp = tempfile.NamedTemporaryFile(suffix=".cpp", delete=False, mode="w")
+        tmp.write(harness)
+        tmp.close()
+        so = tmp.name.replace(".cpp", ".dll" if os.name == "nt" else ".so")
+        try:
+            flags = ["-static", "-static-libgcc", "-static-libstdc++"] if os.name == "nt" else ["-fPIC"]
+            subprocess.check_call([gxx, "-O2", "-shared", "-std=c++17", "-Wall", "-Werror", *flags, tmp.name, "-o", so])
+            cl = ctypes.CDLL(so)
+            u64p = ctypes.POINTER(ctypes.c_uint64)
+            u32p = ctypes.POINTER(ctypes.c_uint32)
+            u8p = ctypes.POINTER(ctypes.c_uint8)
+            cl.run_bfs_sat_test.argtypes = [u64p, u8p, ctypes.c_uint, ctypes.c_uint64, u64p, u64p, u64p, ctypes.c_uint64, u32p, u32p]
+            s0_v = np.array([2, 3, 17, 29, 43, 61, 89, 113, 151, 211, 307, 409, 521, 631, 751, 881], dtype=np.uint64)
+            s0_c = np.array([0, 0] + [3] * 14, dtype=np.uint8)
+            dv = np.zeros(60000, dtype=np.uint64)
+            dm = np.zeros(60000, dtype=np.uint64)
+            ht = np.zeros(131072, dtype=np.uint64)
+            l1_c = ctypes.c_uint32(0)
+            l2_c = ctypes.c_uint32(0)
+            cl.run_bfs_sat_test(
+                s0_v.ctypes.data_as(u64p), s0_c.ctypes.data_as(u8p), len(s0_v),
+                ctypes.c_uint64((1 << 50) - 1),
+                dv.ctypes.data_as(u64p), dm.ctypes.data_as(u64p), ht.ctypes.data_as(u64p), 131071,
+                ctypes.byref(l1_c), ctypes.byref(l2_c),
+            )
+            assert int(l1_c.value) <= 25 and int(l2_c.value) >= 2000
+            assert int(dm[int(l1_c.value)] & 0x3F) >= 4
+        finally:
+            try: os.unlink(tmp.name)
+            except OSError: pass
+            try: os.unlink(so)
+            except OSError: pass
+
+
+
 
 
 

@@ -2822,32 +2822,46 @@ def _gpu_probe_queries(
                             if l1_e <= n_0:
                                 return {}
                         s1_gpu = cp.ascontiguousarray(dict_vals[n_0:l1_e])
-                        # Cross non-zero-cost committed/anchor hubs in [0, n_bfs_roots) with seeds & other hubs cleanly
+                        # Cross non-zero-cost committed/anchor/extreme hubs cleanly while preserving exact true costs in dict_meta & ht_gpu
                         l1_hub_e = l1_e
                         has_hub_roots = any(c > 0 for c in s0_costs[:n_bfs_roots])
                         if has_hub_roots and max_cost_pool >= 2 and l1_e < max_n_native:
-                            hub_cap = min(max_n_native, max(32_768, int(max_n_native * 0.12)))
-                            l1_hub_e = _expand_bfs(0, n_bfs_roots, 0, n_bfs_roots, 1, min(4, max_cost_pool), hub_cap)
-                        l2_e = _expand_bfs(n_0, l1_hub_e, 0, n_bfs_roots, 0, min(max_cost_pool, 4 if has_hub_roots else 2), max_n_native)
+                            hub_cap = min(max_n_native, max(65_536, int(max_n_native * 0.10)))
+                            l1_hub_e = _expand_bfs(0, n_bfs_roots, 0, n_bfs_roots, 1, min(10, max_cost_pool + 6), hub_cap)
+                            if n_0 > n_bfs_roots and l1_hub_e < max_n_native:
+                                hi_hub_cap = min(max_n_native, max(131_072, int(max_n_native * 0.16)))
+                                l1_hub_e = _expand_bfs(n_bfs_roots, n_0, 0, n_bfs_roots, 0, min(14, max_cost_pool + 10), hi_hub_cap)
+                        eff_l1 = l1_hub_e if (has_hub_roots and l1_hub_e > l1_e + 16) else l1_e
+                        c_l2 = min(12, max_cost_pool + 8) if has_hub_roots else min(2, max_cost_pool)
+                        c_l3 = min(14, max_cost_pool + 10) if has_hub_roots else 3
+                        c_l4 = min(15, max_cost_pool + 11) if has_hub_roots else 4
+                        c_l5 = min(16, max_cost_pool + 12) if has_hub_roots else 5
+                        c_l6 = min(18, max_cost_pool + 13) if has_hub_roots else 6
+                        l2_e = _expand_bfs(n_0, eff_l1, 0, n_bfs_roots, 0, c_l2, max_n_native)
                         l3_e = l2_e
                         if max_cost_pool >= 3 and l3_e < max_n_native:
-                            _expand_bfs(n_0, l1_e, n_0, l1_e, 1, 3, int(max_n_native * 0.45))
-                            l3_e = _expand_bfs(l1_e, l2_e, 0, n_bfs_roots, 0, 3, int(max_n_native * 0.65))
+                            _expand_bfs(n_0, eff_l1, n_0, eff_l1, 1, c_l3, int(max_n_native * 0.45))
+                            l3_e = _expand_bfs(eff_l1, l2_e, 0, n_bfs_roots, 0, c_l3, int(max_n_native * 0.65))
                         l4_e = l3_e
                         if max_cost_pool >= 4 and l4_e < max_n_native:
-                            _expand_bfs(l1_e, l2_e, n_0, l1_e, 0, 4, int(max_n_native * 0.85))
-                            l4_e = _expand_bfs(l2_e, l3_e, 0, n_bfs_roots, 0, 4, max_n_native)
+                            _expand_bfs(eff_l1, l2_e, n_0, eff_l1, 0, c_l4, int(max_n_native * 0.85))
+                            l4_e = _expand_bfs(l2_e, l3_e, 0, n_bfs_roots, 0, c_l4, max_n_native)
                         l5_e = l4_e
                         if max_cost_pool >= 5 and l4_e < max_n_native:
-                            l5_e = _expand_bfs(l2_e, l3_e, n_0, l1_e, 0, 5, int(max_n_native * 0.90))
+                            l5_e = _expand_bfs(l2_e, l3_e, n_0, eff_l1, 0, c_l5, int(max_n_native * 0.90))
                             if l5_e < max_n_native:
-                                l5_e = _expand_bfs(l3_e, l4_e, 0, n_bfs_roots, 0, 5, max_n_native)
+                                l5_e = _expand_bfs(l3_e, l4_e, 0, n_bfs_roots, 0, c_l5, max_n_native)
+                        l6_top = l5_e
                         if max_cost_pool >= 6 and l5_e < max_n_native:
-                            l6_e = _expand_bfs(l2_e, l3_e, n_0, l2_e, 0, 6, int(max_n_native * 0.88))
-                            if l6_e < max_n_native:
-                                l6_e = _expand_bfs(l3_e, l4_e, n_0, l1_e, 0, 6, max_n_native)
-                            if l6_e < max_n_native:
-                                _expand_bfs(l4_e, l5_e, 0, n_bfs_roots, 0, 6, max_n_native)
+                            l6_top = _expand_bfs(l2_e, l3_e, n_0, l2_e, 0, c_l6, int(max_n_native * 0.88))
+                            if l6_top < max_n_native:
+                                l6_top = _expand_bfs(l3_e, l4_e, n_0, eff_l1, 0, c_l6, max_n_native)
+                            if l6_top < max_n_native:
+                                l6_top = _expand_bfs(l4_e, l5_e, 0, n_bfs_roots, 0, c_l6, max_n_native)
+                        if max_cost_pool >= 5 and l6_top < int(max_n_native * 0.85) and l5_e > l4_e:
+                            l6_top = _expand_bfs(l4_e, l5_e, n_0, eff_l1, 0, min(20, c_l6 + 2), max_n_native)
+                            if l6_top < int(max_n_native * 0.85) and l6_top > l5_e:
+                                _expand_bfs(l5_e, l6_top, 0, n_bfs_roots, 0, min(20, c_l6 + 2), max_n_native)
 
                         n_dict = min(int(d_count.item()), dict_alloc)
                         d_count = None
@@ -3830,6 +3844,8 @@ def _gpu_probe_queries(
                                 hb_gates = {cq[0]: int(cq[1]) for cq in prio_hq[:max_hb_tot]}
                                 hb_m_cands: list[int] = [int(v) for v in s0 if 2 <= v <= 100_000]
                                 hb_m_cands.extend([int(v) for v in s0 if v > 100_000][:256])
+                                if tpair_targets:
+                                    hb_m_cands.extend(sorted(int(t) for t in tpair_targets if 2 <= int(t) <= min(vl, 1_000_000))[:64])
                                 if len(hb_m_cands) < 1024:
                                     cheap_pool_idx = cp.where((cost_gpu <= 4) & (pool_gpu >= 2) & (pool_gpu <= 1_000_000))[0][:1024]
                                     if len(cheap_pool_idx) > 0:
@@ -6121,6 +6137,134 @@ def _score_saddle_worst_branches(
     return worst_targets, f_keep
 
 
+def _hypergraph_bellman_ford_defs(
+    edges_pool: set[tuple[str, int, int, int]] | list[tuple[str, int, int, int]],
+    seeds_set: set[int],
+    targets: list[int],
+    vl: int,
+    *,
+    mode: str = "shortest",
+    share_weights: Optional[dict[int, float]] = None,
+    maxima_bonus_vals: Optional[set[int]] = None,
+    max_rounds: int = 24,
+    max_time_s: float = 0.25,
+) -> tuple[set[int], dict[int, tuple[str, int, int]], dict[int, float]]:
+    """
+    Global frontier Bellman-Ford shortest-path & Steiner relaxation over a 2-input
+    arithmetic hypergraph `edges_pool = {(op, a, b, rv)}`.
+
+    Unlike single-pass FIFO BFS (`_reachable_defs_from_edges`), iteratively relaxes
+    all reachable hyperedges up to `max_rounds` using exact deduplicated ancestor cones
+    (`cone_nodes[a] | cone_nodes[b]`) and live-parent acyclicity checks, optimizing:
+      - `mode="shortest"`: exact minimum shared DAG cone cost per node.
+      - `mode="steiner"`: amortized global Steiner objective weighted by target support.
+      - `mode="maxima"`: upper-extreme backbone-weighted global DAG relaxation.
+    Returns `(reached_values, acyclic_defs_map, best_scores)`.
+    """
+    t0_bf = time.perf_counter()
+    valid_edges: list[tuple[str, int, int, int]] = []
+    by_arg: dict[int, list[tuple[str, int, int, int]]] = defaultdict(list)
+    seen_e: set[tuple[str, int, int, int]] = set()
+    for ed in sorted(edges_pool):
+        op, a, b, rv = ed
+        if rv in seeds_set or rv == a or rv == b or ed in seen_e:
+            continue
+        if apply_op(op, a, b, vl) != rv:
+            continue
+        seen_e.add(ed)
+        valid_edges.append(ed)
+        by_arg[a].append(ed)
+        if b != a:
+            by_arg[b].append(ed)
+
+    reached: set[int] = set(seeds_set)
+    defs_out: dict[int, tuple[str, int, int]] = {}
+    cone_nodes: dict[int, frozenset[int]] = {s: frozenset() for s in seeds_set}
+    best_score: dict[int, float] = {s: 0.0 for s in seeds_set}
+    best_sz: dict[int, int] = {s: 0 for s in seeds_set}
+    if not valid_edges:
+        return reached, defs_out, best_score
+
+    node_w: dict[int, float] = {}
+    if mode != "shortest":
+        sw = share_weights or {}
+        mb = maxima_bonus_vals or set()
+        for _, a, b, rv in valid_edges:
+            for nv in (a, b, rv):
+                if nv in seeds_set or nv in node_w:
+                    continue
+                sup = max(1.0, float(sw.get(nv, 1.0)))
+                w_v = 1.0 / min(5.0, 1.0 + 0.65 * max(0.0, sup - 1.0))
+                if mode == "maxima" and nv in mb:
+                    w_v *= 0.55
+                node_w[nv] = w_v
+
+    def _depends_on(start_u: int, forbidden_v: int) -> bool:
+        if start_u in seeds_set or start_u not in defs_out:
+            return False
+        if start_u == forbidden_v:
+            return True
+        stk_c = [start_u]
+        vis_c = set(seeds_set)
+        while stk_c:
+            cur_u = stk_c.pop()
+            if cur_u == forbidden_v:
+                return True
+            if cur_u in vis_c or cur_u not in defs_out:
+                continue
+            vis_c.add(cur_u)
+            _, ca, cb = defs_out[cur_u]
+            stk_c.append(ca)
+            stk_c.append(cb)
+        return False
+
+    frontier: set[int] = set(seeds_set)
+    for _ in range(max_rounds):
+        if not frontier or (time.perf_counter() - t0_bf) > max_time_s:
+            break
+        cand_edges: list[tuple[str, int, int, int]] = []
+        seen_re: set[tuple[str, int, int, int]] = set()
+        for u_f in frontier:
+            for ed in by_arg.get(u_f, ()):
+                if ed not in seen_re:
+                    seen_re.add(ed)
+                    cand_edges.append(ed)
+        next_frontier: set[int] = set()
+        for op, a, b, rv in cand_edges:
+            if a not in reached or b not in reached:
+                continue
+            w_rv = 1.0 if mode == "shortest" else node_w.get(rv, 1.0)
+            lb = w_rv + max(best_score[a], best_score[b])
+            if rv in best_score and lb > best_score[rv] + 1e-9:
+                continue
+            ca = cone_nodes[a]
+            cb = cone_nodes[b]
+            if rv in ca or rv in cb:
+                continue
+            u_set = ca | cb
+            cand_sz = 1 + len(u_set)
+            if mode == "shortest":
+                cand_score = float(cand_sz)
+            else:
+                cand_score = w_rv + sum(node_w.get(x, 1.0) for x in u_set)
+            cur_sc = best_score.get(rv)
+            if cur_sc is not None:
+                cur_sz = best_sz[rv]
+                if cand_score > cur_sc + 1e-9 or (abs(cand_score - cur_sc) <= 1e-9 and cand_sz >= cur_sz):
+                    continue
+            if rv in defs_out and (_depends_on(a, rv) or _depends_on(b, rv)):
+                continue
+            reached.add(rv)
+            defs_out[rv] = (op, a, b)
+            cone_nodes[rv] = u_set | {rv}
+            best_score[rv] = cand_score
+            best_sz[rv] = cand_sz
+            next_frontier.add(rv)
+        frontier = next_frontier
+
+    return reached, defs_out, best_score
+
+
 def gpu_native_solve_puzzle(
     puzzle: Puzzle,
     *,
@@ -6554,6 +6698,39 @@ def gpu_native_solve_puzzle(
             break
     cf_probe_vals = sorted(cf_probe_set, key=lambda v: (v.bit_length(), v))[:32]
 
+    # Mine Both Extremes (minima <-> maxima quotients, remainders, overshoot & top-bit shared MSB trunks)
+    t_smalls = [t for t in targets[:4] if t >= 2]
+    extreme_links: list[tuple[int, int, int, int, bool]] = []  # (t_lo, t_hi, q_ex, rem_ex, sub_mode)
+    extreme_probe_set: set[int] = set()
+    msb_counts: dict[int, int] = defaultdict(int)
+    for t_hi in targets:
+        bl_t = t_hi.bit_length()
+        for sh_m in (16, 20, 24, 28, 32):
+            if bl_t > sh_m + 6:
+                msb_v = t_hi >> sh_m
+                if 16 <= msb_v <= vl and msb_v not in seeds_set and msb_v not in t_set:
+                    msb_counts[msb_v] += 1
+        for t_lo in t_smalls:
+            if t_hi <= t_lo:
+                continue
+            q_ex, r_ex = divmod(t_hi, t_lo)
+            if q_ex >= 2 and q_ex <= vl and r_ex <= (t_lo >> 1 or 1) and (r_ex == 0 or r_ex.bit_length() <= max(16, bl_t - 10)):
+                extreme_links.append((t_lo, t_hi, q_ex, r_ex, False))
+                for ev in (q_ex, r_ex):
+                    if 2 <= ev <= vl and ev not in seeds_set:
+                        extreme_probe_set.add(ev)
+            r_up = t_lo - r_ex if r_ex > 0 else 0
+            q_up = q_ex + 1
+            if r_up > 0 and q_up * t_lo <= vl and r_up.bit_length() <= max(16, bl_t - 10):
+                extreme_links.append((t_lo, t_hi, q_up, r_up, True))
+                for ev in (q_up, r_up):
+                    if 2 <= ev <= vl and ev not in seeds_set:
+                        extreme_probe_set.add(ev)
+    msb_hubs = [mv for mv, cnt in sorted(msb_counts.items(), key=lambda kv: (-kv[1], -kv[0].bit_length(), kv[0])) if cnt >= 2][:16]
+    extreme_probe_set.update(msb_hubs)
+    anchor_pool.update(extreme_probe_set)
+    extreme_probe_vals = sorted(extreme_probe_set, key=lambda v: (v.bit_length(), v))[:24]
+
     prev_multi = _GPU_MULTI_ACTIVE
     eff_multi_solve = (
         (_GPU_MULTI_ACTIVE if (_GPU_RPC_CLIENT is not None and not _GPU_SERVER_LOCAL) else True)
@@ -6631,16 +6808,30 @@ def gpu_native_solve_puzzle(
                 fk_extras = sorted(v for v in f_keep if v not in set(basis_0) and 0 < v <= vl)
                 if fk_extras:
                     basis_0 = sorted(set(basis_0 + fk_extras[: max(0, cap_base - len(basis_0))]))
-            # Asymmetric Twin-GPU basis on GPU 1: prioritize F_keep high-bit trunks + GCD hubs + unexplored values
-            alt_cands = (
-                list(seeds_set)
-                + [v for v in full_pool if 2 <= v <= 512][:40]
-                + gcd_hubs
-                + sorted((v for v in f_keep if v.bit_length() >= 16), key=lambda x: (-len(val_users.get(x, ())), -x.bit_length()))[:96]
-                + sorted(f_keep | committed_hubs | discovered_hubs)
-                + [v for idx_v, v in enumerate(full_pool) if (idx_v % 2) == 1]
-            )
-            basis_1 = sorted({v for v in alt_cands if 0 < v <= vl})[:cap_base]
+            if wave >= 1 and committed_hubs:
+                # Asymmetric Anti-Saddle Extremes Twin-GPU basis on GPU 1: escape `committed_hubs` local basin
+                # via extremes (quotients/MSB hubs + GCD + non-committed discovered hubs + full_pool alt slices)
+                escape_cands = (
+                    list(seeds_set)
+                    + [v for v in full_pool if 2 <= v <= 512][:48]
+                    + gcd_hubs
+                    + extreme_probe_vals
+                    + sorted((discovered_hubs - committed_hubs), key=lambda x: (-x.bit_length(), x))[:96]
+                    + sorted(f_keep)[:64]
+                    + [v for idx_v, v in enumerate(full_pool) if (idx_v % 2) == 1]
+                )
+                basis_1 = sorted({v for v in escape_cands if 0 < v <= vl})[:cap_base]
+            else:
+                alt_cands = (
+                    list(seeds_set)
+                    + [v for v in full_pool if 2 <= v <= 512][:40]
+                    + gcd_hubs
+                    + extreme_probe_vals
+                    + sorted((v for v in f_keep if v.bit_length() >= 16), key=lambda x: (-len(val_users.get(x, ())), -x.bit_length()))[:96]
+                    + sorted(f_keep | committed_hubs | discovered_hubs)
+                    + [v for idx_v, v in enumerate(full_pool) if (idx_v % 2) == 1]
+                )
+                basis_1 = sorted({v for v in alt_cands if 0 < v <= vl})[:cap_base]
             if len(basis_1) < 2:
                 basis_1 = list(basis_0)
             basis_cost_map: dict[int, int] = {sv: 0 for sv in seeds_set}
@@ -6680,8 +6871,7 @@ def gpu_native_solve_puzzle(
             if wave == 0:
                 eff_s2 = eff_w0
             elif wave == 1 and best_prog is not None:
-                # Fast F_keep-seeded Saddle wave (~80M-96M sweeps in ~5s, unlocking deep saddle cuts)
-                eff_s2 = min(eff_wmax, max(eff_w0 // 2, min(96_000_000, eff_w0)))
+                eff_s2 = min(eff_wmax, max(eff_w0, 160_000_000 if vl_bits >= 48 else eff_w0))
             else:
                 eff_s2 = min(eff_wmax, max(eff_w0, int(eff_w0 * (1.35 if wave == 2 else 1.5))))
             base_y_w = 24_576 if vl_bits < 28 else (32_768 if vl_bits < 50 else 45_056)
@@ -6718,6 +6908,10 @@ def gpu_native_solve_puzzle(
                 if cv not in seen_qt:
                     seen_qt.add(cv)
                     queries.append((cv, 12, _build_target_query_list(cv, basis_0, small_d, vl, neighbor_rad=6)))
+            for ev in extreme_probe_vals[:16]:
+                if ev not in seen_qt:
+                    seen_qt.add(ev)
+                    queries.append((ev, 12, _build_target_query_list(ev, basis_0, small_d, vl, neighbor_rad=6)))
 
             # Synchronize Host-RAM C99 Universal U discovery (Wave 0 cold start) OR concurrent
             # CPU SetWalk / Recombiner refinement while GPU Server processes run CUDA sweeps.
@@ -7000,8 +7194,56 @@ def gpu_native_solve_puzzle(
                     if tv_k in t_set and valid_st:
                         pathway_by_target[tv_k].append((len(valid_st), valid_st))
 
-            # Guarantee full reachability across all targets cleanly on GPU-derived pathways
-            reach_chk, defs_reach = _reachable_defs_from_edges(pathway_edges)
+            # Global shortest-path & Steiner Bellman-Ford relaxation across ALL discovered hyperedges
+            def _solve_global_bellman_ford_pack():
+                r_s, d_s, _ = _hypergraph_bellman_ford_defs(pathway_edges, seeds_set, targets, vl, mode="shortest")
+                r_f, d_f = _reachable_defs_from_edges(pathway_edges)
+                for rv_f, df_v in d_f.items():
+                    if rv_f not in r_s:
+                        r_s.add(rv_f)
+                        d_s[rv_f] = df_v
+                sup_w: dict[int, float] = defaultdict(float)
+                max_backbone: set[int] = set()
+                hi_thresh_idx = max(0, (len(targets) * 3) // 4)
+                hi_tgts = set(targets[hi_thresh_idx:]) if targets else set()
+                for tv_u in targets:
+                    stk_u = [tv_u]
+                    vis_u = set(seeds_set)
+                    is_max_t = (tv_u in hi_tgts)
+                    while stk_u:
+                        uu = stk_u.pop()
+                        if uu in vis_u or uu not in d_s:
+                            continue
+                        vis_u.add(uu)
+                        sup_w[uu] += 1.0
+                        if is_max_t:
+                            max_backbone.add(uu)
+                        _, ua, ub = d_s[uu]
+                        stk_u.append(ua)
+                        stk_u.append(ub)
+                for tv_u, recs_u in pathway_by_target.items():
+                    seen_rec_u: set[int] = set()
+                    for _, st_u in recs_u[:6]:
+                        for _, _, _, rvu in st_u:
+                            if rvu not in seeds_set and rvu not in seen_rec_u:
+                                seen_rec_u.add(rvu)
+                                sup_w[rvu] += 0.35
+                _, d_st, _ = _hypergraph_bellman_ford_defs(
+                    pathway_edges, seeds_set, targets, vl, mode="steiner", share_weights=sup_w,
+                )
+                for rv_f, df_v in d_s.items():
+                    if rv_f not in d_st:
+                        d_st[rv_f] = df_v
+                d_mx: dict[int, tuple[str, int, int]] = {}
+                if max_backbone:
+                    _, d_mx, _ = _hypergraph_bellman_ford_defs(
+                        pathway_edges, seeds_set, targets, vl, mode="maxima",
+                        share_weights=sup_w, maxima_bonus_vals=max_backbone,
+                    )
+                return r_s, d_s, d_st, d_mx
+
+            reach_chk, defs_short, defs_steiner, defs_maxima = _solve_global_bellman_ford_pack()
+            defs_reach = defs_steiner or defs_short
             if cf_bridges:
                 for t_lo, t_hi, p_k, q_k, err_k, r_gt in cf_bridges:
                     if (p_k > 1 and p_k not in reach_chk) or (q_k > 1 and q_k not in reach_chk) or (err_k > 0 and err_k not in reach_chk):
@@ -7035,12 +7277,34 @@ def gpu_native_solve_puzzle(
                             if st[3] not in seeds_set:
                                 pathway_edges.add(st)
                         pathway_by_target[t_hi].append((len(cf_st) + 4, cf_st))
-                reach_chk, defs_reach = _reachable_defs_from_edges(pathway_edges)
+            if extreme_links:
+                for t_lo, t_hi, q_ex, r_ex, sub_mode in extreme_links:
+                    if q_ex not in reach_chk or (r_ex > 0 and r_ex not in reach_chk):
+                        continue
+                    prod_ex = q_ex * t_lo
+                    if prod_ex <= 0 or prod_ex > vl:
+                        continue
+                    ex_st: list[tuple[str, int, int, int]] = [("*", q_ex, t_lo, prod_ex)]
+                    if r_ex > 0:
+                        ex_op = "-" if sub_mode else "+"
+                        if apply_op(ex_op, prod_ex, r_ex, vl) != t_hi:
+                            continue
+                        ex_st.append((ex_op, prod_ex, r_ex, t_hi))
+                    elif prod_ex != t_hi:
+                        continue
+                    for st in ex_st:
+                        if st[3] not in seeds_set:
+                            pathway_edges.add(st)
+                    pathway_by_target[t_hi].append((len(ex_st) + 4, ex_st))
+            if cf_bridges or extreme_links:
+                reach_chk, defs_short, defs_steiner, defs_maxima = _solve_global_bellman_ford_pack()
+                defs_reach = defs_steiner or defs_short
             if any(t not in reach_chk for t in targets) and best_prog is None:
                 _close_unreached_on_gpu(targets, pathway_edges, discovered_hubs | committed_hubs)
-                reach_chk, defs_reach = _reachable_defs_from_edges(pathway_edges)
+                reach_chk, defs_short, defs_steiner, defs_maxima = _solve_global_bellman_ford_pack()
+                defs_reach = defs_steiner or defs_short
 
-            # Assemble candidate complete end-to-end programs (ML-guided, shortest-cone, localized)
+            # Assemble candidate complete end-to-end programs (Global Bellman-Ford, Steiner/Maxima, & ML-guided)
             variant_progs: list[list[Instruction]] = []
             if wave_overlap_progs:
                 variant_progs.extend(wave_overlap_progs)
@@ -7095,7 +7359,11 @@ def gpu_native_solve_puzzle(
                     diag_warn("gpu_native_compile", f"{puzzle.id} wave={wave} compile_dag failed", exc_tc)
 
             if all(t in reach_chk for t in targets):
-                _try_compile_defs(defs_reach)
+                _try_compile_defs(defs_steiner)
+                if defs_short and defs_short != defs_steiner:
+                    _try_compile_defs(defs_short, fast_screen=True)
+                if defs_maxima and defs_maxima != defs_steiner and defs_maxima != defs_short:
+                    _try_compile_defs(defs_maxima, fast_screen=True)
 
             # ML-ranked shared assembly across `pathway_by_target` using calibrated `score_recipe_delta_batch`
             if all(t in reach_chk for t in targets):
