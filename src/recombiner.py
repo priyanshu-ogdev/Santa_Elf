@@ -125,18 +125,25 @@ def _solve_recombine_cpsat(
             model.Add(use_v[val_to_idx[t]] == 1)
 
     if base_defs and all(t in base_defs or t in free_set for t in req_targets):
-        model.Add(sum(use_v) <= len(base_defs))
+        # When best_prog has register spills (cur_best_len > len(base_defs)), allow
+        # spill-eliminating DAGs up to cur_best_len - 1 nodes so higher-node / zero-spill
+        # solutions remain reachable instead of being blocked at <= len(base_defs).
+        max_cpsat_nodes = len(base_defs) if cur_best_len <= len(base_defs) else (cur_best_len - 1)
+        model.Add(sum(use_v) <= max_cpsat_nodes)
 
     if edge_penalties:
-        # Lexicographic objective: primary = sum(use_v), tie-break = liveness-span penalty (<= 2*nv < M).
-        obj_m = 2 * nv + 1
+        # Lexicographic objective for sub-node span tie-breakers (pw in {1, 2}, sum <= 2*nv < tie_scale),
+        # while spill-relief penalties (pw >= 3) trade off linearly in DAG-node equivalents.
+        tie_scale = 2 * nv + 1
         pen_terms = []
         for ei, e_tup in enumerate(filt_edges):
-            pw = edge_penalties.get(e_tup, edge_penalties.get(_norm_edge(*e_tup), 0))
-            if pw > 0:
+            pw = int(edge_penalties.get(e_tup, edge_penalties.get(_norm_edge(*e_tup), 0)))
+            if pw >= 3:
+                pen_terms.append((pw * tie_scale) * use_e[ei])
+            elif pw > 0:
                 pen_terms.append((2 if pw >= 2 else 1) * use_e[ei])
         if pen_terms:
-            model.Minimize(obj_m * sum(use_v) + sum(pen_terms))
+            model.Minimize(tie_scale * sum(use_v) + sum(pen_terms))
         else:
             model.Minimize(sum(use_v))
     else:
@@ -724,6 +731,45 @@ def recombine_variants(
                                     break
                             except Exception as exc:
                                 diag_warn("recombiner_compile_ban", f"{puzzle.id} span-ban compile failed", exc)
+
+        # If best_prog currently incurs register spills and shrinking passes stalled,
+        # penalize long-span base edges so CP-SAT can trade extra local nodes for a zero-spill compile.
+        if (
+            not improved_pass
+            and len(best_prog) > len(best_defs)
+            and (time.monotonic() - t0) < time_limit * 0.90
+        ):
+            spill_excess = len(best_prog) - len(best_defs)
+            spill_pen_map = dict(edge_pen_map)
+            high_span_base = 0
+            for e_b in base_edges:
+                oa = orig_order.get(e_b[1], -99)
+                ob = orig_order.get(e_b[2], -99)
+                orv = orig_order.get(e_b[3], -99)
+                da = 0 if (e_b[1] in seeds_set or oa < 0 or orv < 0) else abs(orv - oa)
+                db = 0 if (e_b[2] in seeds_set or ob < 0 or orv < 0) else abs(orv - ob)
+                if max(da, db) >= 24:
+                    spill_pen_map[_norm_edge(*e_b)] = max(3, min(12, spill_excess + 2))
+                    high_span_base += 1
+            if high_span_base > 0:
+                sol_sp = _solve_hypergraph_cover(
+                    targets, seeds_set, clean_edges, len(best_prog),
+                    base_defs=best_defs,
+                    edge_penalties=spill_pen_map,
+                    cpsat_workers=cpsat_workers,
+                    time_limit=min(0.85, max(0.20, time_limit - (time.monotonic() - t0))),
+                )
+                if sol_sp is not None and len(sol_sp) < len(best_prog):
+                    try:
+                        p_sp = _compile_fast_then_full(
+                            puzzle, sol_sp, len(best_prog), compile_trials,
+                            max_time_s=max(0.25, time_limit - (time.monotonic() - t0)),
+                        )
+                        if len(p_sp) < len(best_prog) and verify_program(puzzle, p_sp).valid:
+                            best_prog = p_sp
+                            improved_pass = True
+                    except Exception as exc:
+                        diag_warn("recombiner_compile_spill", f"{puzzle.id} spill-relief compile failed", exc)
 
         if not improved_pass:
             break

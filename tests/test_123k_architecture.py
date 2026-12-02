@@ -3205,6 +3205,156 @@ extern "C" int run_bfs_sat_test(
             except OSError: pass
 
 
+def test_recombiner_spill_tradeoff_bf_cone_refresh_and_wave_dedup():
+    import src.recombiner as rec
+    import src.mitm2_engine as m2
+    from src.utils import Puzzle, Instruction
+
+    # 1. Recombiner CP-SAT unlocks len(base_defs) < sum(use_v) < cur_best_len to eliminate spills
+    free_set = {2, 3}
+    req_targets = [27]
+    base_defs = {
+        4: ("*", 2, 2),
+        8: ("*", 4, 2),
+        24: ("*", 8, 3),
+        27: ("+", 24, 3),
+    }
+    edges_rec = [
+        ("*", 2, 2, 4),
+        ("*", 4, 2, 8),
+        ("*", 8, 3, 24),
+        ("+", 24, 3, 27),
+        # Disjoint 5-op alternative avoiding penalized edge ("*", 8, 3, 24)
+        ("+", 2, 3, 5),
+        ("+", 5, 5, 10),
+        ("+", 10, 10, 20),
+        ("+", 20, 5, 25),
+        ("+", 25, 2, 27),
+    ]
+    edge_pen = {("*", 8, 3, 24): 25}
+    sol_spill_free = rec._solve_recombine_cpsat(
+        req_targets,
+        free_set,
+        edges_rec,
+        cur_best_len=7,  # e.g. 4 DAG nodes + 3 register spills
+        base_defs=base_defs,
+        edge_penalties=edge_pen,
+        num_workers=1,
+        time_limit=1.0,
+    )
+    assert sol_spill_free is not None
+    assert len(sol_spill_free) == 5
+    assert sol_spill_free.get(24) != ("*", 8, 3) and sol_spill_free[27] == ("+", 25, 2)
+
+    # Zero-spill incumbent (cur_best_len == len(base_defs)) keeps <= len(base_defs) cap
+    sol_tight = rec._solve_recombine_cpsat(
+        req_targets,
+        free_set,
+        edges_rec,
+        cur_best_len=4,
+        base_defs=base_defs,
+        edge_penalties=edge_pen,
+        num_workers=1,
+        time_limit=1.0,
+    )
+    assert sol_tight is None or len(sol_tight) <= 4
+
+    # 2. _hypergraph_bellman_ford_defs refreshes stale same_active cones & propagates past lb
+    seeds_rc = {2, 3}
+    edges_rc = {
+        ("*", 3, 3, 9),
+        ("+", 9, 2, 11),
+        ("+", 9, 3, 12),
+        ("+", 12, 11, 23),
+        ("+", 23, 3, 26),
+        ("+", 2, 3, 5),
+        ("+", 5, 3, 8),
+        ("+", 8, 2, 10),
+        ("+", 10, 2, 12),
+    }
+    sw_rc = {5: 10.0, 8: 10.0, 10: 10.0}
+    r_rc, d_rc, sc_rc = m2._hypergraph_bellman_ford_defs(
+        edges_rc, seeds_rc, [26], 10_000, mode="steiner", share_weights=sw_rc, max_rounds=12,
+    )
+    assert {12, 23, 26}.issubset(r_rc)
+    assert d_rc[12] == ("+", 10, 2)
+
+    def _true_cone(defs_map: dict[int, tuple[str, int, int]], v: int) -> set[int]:
+        if v in seeds_rc or v not in defs_map:
+            return set()
+        _, a, b = defs_map[v]
+        return {v} | _true_cone(defs_map, a) | _true_cone(defs_map, b)
+
+    def _node_w(v: int) -> float:
+        sup = max(1.0, float(sw_rc.get(v, 1.0)))
+        return 1.0 / min(5.0, 1.0 + 0.65 * max(0.0, sup - 1.0))
+
+    true_sc_23 = sum(_node_w(x) for x in _true_cone(d_rc, 23))
+    true_sc_26 = sum(_node_w(x) for x in _true_cone(d_rc, 26))
+    assert abs(float(sc_rc[23]) - true_sc_23) < 1e-6
+    assert abs(float(sc_rc[26]) - true_sc_26) < 1e-6
+
+    # 3. Single Bellman-Ford pack per wave even when extreme_links fires
+    p_dedup = Puzzle("bf_dedup", [2, 3], [101, 205], 1_000_000, registers=12)
+    seed_dedup = [
+        Instruction("*", 0, 1, 2),   # 6
+        Instruction("*", 2, 2, 3),   # 36
+        Instruction("+", 3, 3, 4),   # 72
+        Instruction("+", 4, 2, 5),   # 78
+        Instruction("+", 5, 2, 6),   # 84
+        Instruction("+", 6, 2, 7),   # 90
+        Instruction("+", 7, 2, 8),   # 96
+        Instruction("+", 8, 1, 9),   # 99
+        Instruction("+", 9, 0, 10),  # 101 (t0)
+        Instruction("*", 10, 0, 11), # 202
+        Instruction("+", 11, 1, 11), # 205 (t1)
+    ]
+    bf_calls = 0
+    probe_waves = 0
+    orig_has = m2.has_gpu_mitm
+    orig_probe = m2._gpu_probe_queries
+    orig_lat = m2.probe_persistent_gpu1_lattice
+    orig_bf = m2._hypergraph_bellman_ford_defs
+
+    def _cnt_probe(*a, **kw):
+        nonlocal probe_waves
+        probe_waves += 1
+        return orig_probe(*a, **kw) if False else {}
+
+    def _cnt_bf(*a, **kw):
+        nonlocal bf_calls
+        bf_calls += 1
+        return orig_bf(*a, **kw)
+
+    try:
+        m2.has_gpu_mitm = lambda: True
+        m2._gpu_probe_queries = _cnt_probe
+        m2.probe_persistent_gpu1_lattice = lambda *a, **kw: 0
+        m2._hypergraph_bellman_ford_defs = _cnt_bf
+        res_dedup = m2.gpu_native_solve_puzzle(
+            p_dedup,
+            seed_prog=seed_dedup,
+            max_s2=1_000_000,
+            wave0_cap=500_000,
+            wave_max_cap=1_000_000,
+            max_saddle_cuts=0,
+            sa_time=0.0,
+            compile_trials=8,
+            cpsat_workers=1,
+            time_budget_s=2.0,
+            max_no_improve_waves=1,
+        )
+        assert verify_program(p_dedup, res_dedup).valid
+        assert probe_waves >= 1
+        assert bf_calls <= 3 * probe_waves
+    finally:
+        m2.has_gpu_mitm = orig_has
+        m2._gpu_probe_queries = orig_probe
+        m2.probe_persistent_gpu1_lattice = orig_lat
+        m2._hypergraph_bellman_ford_defs = orig_bf
+
+
+
 
 
 

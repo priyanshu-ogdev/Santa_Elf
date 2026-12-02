@@ -2832,6 +2832,7 @@ def _gpu_probe_queries(
                                 hi_hub_cap = min(max_n_native, max(131_072, int(max_n_native * 0.16)))
                                 l1_hub_e = _expand_bfs(n_bfs_roots, n_0, 0, n_bfs_roots, 0, min(14, max_cost_pool + 10), hi_hub_cap)
                         eff_l1 = l1_hub_e if (has_hub_roots and l1_hub_e > l1_e + 16) else l1_e
+                        l1_cross_top = min(eff_l1, n_0 + 24_576)
                         c_l2 = min(12, max_cost_pool + 8) if has_hub_roots else min(2, max_cost_pool)
                         c_l3 = min(14, max_cost_pool + 10) if has_hub_roots else 3
                         c_l4 = min(15, max_cost_pool + 11) if has_hub_roots else 4
@@ -2840,26 +2841,26 @@ def _gpu_probe_queries(
                         l2_e = _expand_bfs(n_0, eff_l1, 0, n_bfs_roots, 0, c_l2, max_n_native)
                         l3_e = l2_e
                         if max_cost_pool >= 3 and l3_e < max_n_native:
-                            _expand_bfs(n_0, eff_l1, n_0, eff_l1, 1, c_l3, int(max_n_native * 0.45))
+                            _expand_bfs(n_0, l1_cross_top, n_0, l1_cross_top, 1, c_l3, int(max_n_native * 0.45))
                             l3_e = _expand_bfs(eff_l1, l2_e, 0, n_bfs_roots, 0, c_l3, int(max_n_native * 0.65))
                         l4_e = l3_e
                         if max_cost_pool >= 4 and l4_e < max_n_native:
-                            _expand_bfs(eff_l1, l2_e, n_0, eff_l1, 0, c_l4, int(max_n_native * 0.85))
+                            _expand_bfs(eff_l1, l2_e, n_0, l1_cross_top, 0, c_l4, int(max_n_native * 0.85))
                             l4_e = _expand_bfs(l2_e, l3_e, 0, n_bfs_roots, 0, c_l4, max_n_native)
                         l5_e = l4_e
                         if max_cost_pool >= 5 and l4_e < max_n_native:
-                            l5_e = _expand_bfs(l2_e, l3_e, n_0, eff_l1, 0, c_l5, int(max_n_native * 0.90))
+                            l5_e = _expand_bfs(l2_e, l3_e, n_0, l1_cross_top, 0, c_l5, int(max_n_native * 0.90))
                             if l5_e < max_n_native:
                                 l5_e = _expand_bfs(l3_e, l4_e, 0, n_bfs_roots, 0, c_l5, max_n_native)
                         l6_top = l5_e
                         if max_cost_pool >= 6 and l5_e < max_n_native:
                             l6_top = _expand_bfs(l2_e, l3_e, n_0, l2_e, 0, c_l6, int(max_n_native * 0.88))
                             if l6_top < max_n_native:
-                                l6_top = _expand_bfs(l3_e, l4_e, n_0, eff_l1, 0, c_l6, max_n_native)
+                                l6_top = _expand_bfs(l3_e, l4_e, n_0, l1_cross_top, 0, c_l6, max_n_native)
                             if l6_top < max_n_native:
                                 l6_top = _expand_bfs(l4_e, l5_e, 0, n_bfs_roots, 0, c_l6, max_n_native)
                         if max_cost_pool >= 5 and l6_top < int(max_n_native * 0.85) and l5_e > l4_e:
-                            l6_top = _expand_bfs(l4_e, l5_e, n_0, eff_l1, 0, min(20, c_l6 + 2), max_n_native)
+                            l6_top = _expand_bfs(l4_e, l5_e, n_0, l1_cross_top, 0, min(20, c_l6 + 2), max_n_native)
                             if l6_top < int(max_n_native * 0.85) and l6_top > l5_e:
                                 _expand_bfs(l5_e, l6_top, 0, n_bfs_roots, 0, min(20, c_l6 + 2), max_n_native)
 
@@ -3155,7 +3156,17 @@ def _gpu_probe_queries(
                         try:
                             core_fq = [it for it in flat_q if it[3] == 0 and it[0] > 1]
                             if core_fq and n_pool >= 16:
-                                dense_idx_g = cp.where(cost_gpu <= 5)[0][:524_288]
+                                le5_idx_g = cp.where(cost_gpu <= 5)[0]
+                                if len(le5_idx_g) > 524_288 and callable(getattr(cp, "concatenate", None)):
+                                    n_low_d = 327_680
+                                    rem_hi_d = 524_288 - n_low_d
+                                    hi_tail_g = le5_idx_g[n_low_d:]
+                                    stride_d = max(1, int(len(hi_tail_g)) // rem_hi_d)
+                                    dense_idx_g = cp.concatenate([le5_idx_g[:n_low_d], hi_tail_g[::stride_d][:rem_hi_d]])
+                                    del hi_tail_g
+                                else:
+                                    dense_idx_g = le5_idx_g[:524_288]
+                                del le5_idx_g
                                 n_dy = int(len(dense_idx_g))
                                 if n_dy > 0:
                                     dense_y_g = cp.ascontiguousarray(pool_gpu[dense_idx_g])
@@ -3182,7 +3193,8 @@ def _gpu_probe_queries(
                                             out_topk.setdefault(tv_r, []).append((len(st_r), st_r))
                                     del cq_v_g, cq_t_g, cq_b_g, dense_best_g, dense_y_g, dense_yc_g
                                     dense_best_g = dense_y_g = dense_yc_g = None
-                        except Exception:
+                        except Exception as exc:
+                            diag_warn("gpu_mitm_k_yj", "Dense cost<=5 join fallback", exc)
                             dense_y_g = dense_yc_g = dense_best_g = near_best_g = near_rem_g = None
 
                         s1_rem_chunks: list[tuple] = []
@@ -3328,7 +3340,8 @@ def _gpu_probe_queries(
                                             lst_nr.sort(key=lambda z: (z[0], z[1]))
                                             for _, _, tv_n, c_cap_n, rem_n, base_c_n, pref_nr, tail_nr in lst_nr[:8]:
                                                 near_s2_items.append((tv_n, c_cap_n, rem_n, base_c_n, pref_nr, tail_nr, False))
-                                except Exception:
+                                except Exception as exc:
+                                    diag_warn("gpu_mitm_k_near", "Near-quotient probe fallback", exc)
                                     near_best_g = near_rem_g = None
                             del q_vals_g, q_tidx_g, q_basec_g
                             best_host = cp.asnumpy(best_gpu)
@@ -6233,9 +6246,10 @@ def _hypergraph_bellman_ford_defs(
         for op, a, b, rv in cand_edges:
             if a not in reached or b not in reached:
                 continue
+            same_active = (defs_out.get(rv) == (op, a, b))
             w_rv = 1.0 if mode == "shortest" else node_w.get(rv, 1.0)
             lb = w_rv + max(best_score[a], best_score[b])
-            if rv in best_score and lb > best_score[rv] + 1e-9:
+            if not same_active and rv in best_score and lb > best_score[rv] + 1e-9:
                 continue
             ca = cone_nodes[a]
             cb = cone_nodes[b]
@@ -6247,16 +6261,21 @@ def _hypergraph_bellman_ford_defs(
                 cand_score = float(cand_sz)
             else:
                 cand_score = w_rv + sum(node_w.get(x, 1.0) for x in u_set)
+            new_cone = u_set | {rv}
             cur_sc = best_score.get(rv)
             if cur_sc is not None:
                 cur_sz = best_sz[rv]
-                if cand_score > cur_sc + 1e-9 or (abs(cand_score - cur_sc) <= 1e-9 and cand_sz >= cur_sz):
+                is_strictly_better = (
+                    cand_score < cur_sc - 1e-9
+                    or (abs(cand_score - cur_sc) <= 1e-9 and cand_sz < cur_sz)
+                )
+                if not is_strictly_better and not (same_active and new_cone != cone_nodes.get(rv)):
                     continue
             if rv in defs_out and (_depends_on(a, rv) or _depends_on(b, rv)):
                 continue
             reached.add(rv)
             defs_out[rv] = (op, a, b)
-            cone_nodes[rv] = u_set | {rv}
+            cone_nodes[rv] = new_cone
             best_score[rv] = cand_score
             best_sz[rv] = cand_sz
             next_frontier.add(rv)
@@ -7242,8 +7261,8 @@ def gpu_native_solve_puzzle(
                     )
                 return r_s, d_s, d_st, d_mx
 
-            reach_chk, defs_short, defs_steiner, defs_maxima = _solve_global_bellman_ford_pack()
-            defs_reach = defs_steiner or defs_short
+            reach_chk, _ = _reachable_defs_from_edges(pathway_edges)
+            added_bridges = False
             if cf_bridges:
                 for t_lo, t_hi, p_k, q_k, err_k, r_gt in cf_bridges:
                     if (p_k > 1 and p_k not in reach_chk) or (q_k > 1 and q_k not in reach_chk) or (err_k > 0 and err_k not in reach_chk):
@@ -7276,7 +7295,10 @@ def gpu_native_solve_puzzle(
                         for st in cf_st:
                             if st[3] not in seeds_set:
                                 pathway_edges.add(st)
+                                added_bridges = True
                         pathway_by_target[t_hi].append((len(cf_st) + 4, cf_st))
+                if added_bridges and extreme_links:
+                    reach_chk, _ = _reachable_defs_from_edges(pathway_edges)
             if extreme_links:
                 for t_lo, t_hi, q_ex, r_ex, sub_mode in extreme_links:
                     if q_ex not in reach_chk or (r_ex > 0 and r_ex not in reach_chk):
@@ -7295,14 +7317,14 @@ def gpu_native_solve_puzzle(
                     for st in ex_st:
                         if st[3] not in seeds_set:
                             pathway_edges.add(st)
+                            added_bridges = True
                     pathway_by_target[t_hi].append((len(ex_st) + 4, ex_st))
-            if cf_bridges or extreme_links:
-                reach_chk, defs_short, defs_steiner, defs_maxima = _solve_global_bellman_ford_pack()
-                defs_reach = defs_steiner or defs_short
+            if added_bridges:
+                reach_chk, _ = _reachable_defs_from_edges(pathway_edges)
             if any(t not in reach_chk for t in targets) and best_prog is None:
                 _close_unreached_on_gpu(targets, pathway_edges, discovered_hubs | committed_hubs)
-                reach_chk, defs_short, defs_steiner, defs_maxima = _solve_global_bellman_ford_pack()
-                defs_reach = defs_steiner or defs_short
+            reach_chk, defs_short, defs_steiner, defs_maxima = _solve_global_bellman_ford_pack()
+            defs_reach = defs_steiner or defs_short
 
             # Assemble candidate complete end-to-end programs (Global Bellman-Ford, Steiner/Maxima, & ML-guided)
             variant_progs: list[list[Instruction]] = []
@@ -7721,9 +7743,11 @@ def gpu_native_solve_puzzle(
                             kept_tv.append(r_d)
                     pathway_by_target[tv_k] = kept_tv
                 kept_edges: set[tuple[str, int, int, int]] = set()
-                for rv, (op, a, b) in new_defs.items():
-                    if apply_op(op, a, b, vl) == rv:
-                        kept_edges.add((op, a, b, rv))
+                for defs_keep in (new_defs, defs_short, defs_steiner, defs_maxima):
+                    if defs_keep:
+                        for rv, (op, a, b) in defs_keep.items():
+                            if rv not in seeds_set and apply_op(op, a, b, vl) == rv:
+                                kept_edges.add((op, a, b, rv))
                 for recs_k in pathway_by_target.values():
                     for _, st_l in recs_k:
                         kept_edges.update(st_l)
