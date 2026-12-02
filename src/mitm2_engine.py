@@ -2445,10 +2445,27 @@ def _bucketed_sort_dict(
     return pool_gpu, cost_gpu, pool_didx_out
 
 
-def _build_y_bank(cp, pool_gpu, cost_gpu, s0_gpu, s1_gpu, eff_max_y: int, y_shard_offset: int, sh_u, tag_mask: int):
+def _build_y_bank(
+    cp,
+    pool_gpu,
+    cost_gpu,
+    s0_gpu,
+    s1_gpu,
+    eff_max_y: int,
+    y_shard_offset: int,
+    sh_u,
+    tag_mask: int,
+    s0_costs_gpu=None,
+):
     """Build <=31b-stratified GPU multiplier bank `y_arr` (all `L0>1`, `L1>1`, plus dense <=31b + strided >31b `pool_gpu`)."""
     n_pool = int(len(pool_gpu))
-    s0_gt1 = s0_gpu[s0_gpu > 1]
+    s0_mask = s0_gpu > 1
+    s0_gt1 = s0_gpu[s0_mask]
+    s0_gt1_costs = (
+        s0_costs_gpu[s0_mask]
+        if s0_costs_gpu is not None and int(len(s0_costs_gpu)) == int(len(s0_gpu))
+        else cp.zeros(int(len(s0_gt1)), dtype=cp.uint8)
+    )
     s1_gt1 = s1_gpu[s1_gpu > 1] if len(s1_gpu) > 0 else s1_gpu
     rem_y = max(1, eff_max_y - int(len(s0_gt1)) - int(len(s1_gt1)))
     try:
@@ -2469,16 +2486,18 @@ def _build_y_bank(cp, pool_gpu, cost_gpu, s0_gpu, s1_gpu, eff_max_y: int, y_shar
     else:
         stride_y = max(1, n_pool // rem_y)
         y_start = (stride_y // 2) if ((y_shard_offset & 1) and stride_y > 1) else 0
-        y_idx = cp.arange(y_start, n_pool, stride_y, dtype=cp.int64)
+        y_idx = cp.arange(y_start, n_pool, stride_y, dtype=cp.int64)[:rem_y]
     y_init = cp.concatenate([s0_gt1, s1_gt1, pool_gpu[y_idx]])
     yc_init = cp.concatenate([
-        cp.zeros(int(len(s0_gt1)), dtype=cp.uint8),
+        s0_gt1_costs.astype(cp.uint8),
         cp.ones(int(len(s1_gt1)), dtype=cp.uint8),
         cost_gpu[y_idx],
     ])
     del y_idx
-    y_packed = cp.sort((y_init << sh_u) | yc_init.astype(cp.uint64))
-    del y_init, yc_init
+    clip_fn = getattr(cp, "clip", None)
+    yc_tag = clip_fn(yc_init, 0, int(tag_mask)).astype(cp.uint64) if callable(clip_fn) else yc_init.astype(cp.uint64)
+    y_packed = cp.sort((y_init << sh_u) | yc_tag)
+    del y_init, yc_init, yc_tag
     y_s = y_packed >> sh_u
     yc_s = (y_packed & cp.uint64(tag_mask)).astype(cp.uint8)
     del y_packed
@@ -2742,7 +2761,6 @@ def _gpu_probe_queries(
                         blk = 256
                         s0_costs_g = cp.asarray(np.array(s0_costs, dtype=np.uint8))
                         k_ins(((n_0 + blk - 1) // blk,), (blk,), (s0_gpu, s0_costs_g, np.uint32(n_0), ht_gpu, ht_mask, np.uint32(shift)))
-                        del s0_costs_g
 
                         def _expand_bfs(a_s: int, a_e: int, b_s: int, b_e: int, same_s: int, max_c: int, cap_n: int, md: int = 1) -> int:
                             cur_c = int(d_count.item())
@@ -2798,9 +2816,19 @@ def _gpu_probe_queries(
 
                         l1_e = _expand_bfs(0, n_bfs_roots, 0, n_bfs_roots, 1, min(1, max_cost_pool), max_n_native)
                         if l1_e <= n_0:
-                            return {}
+                            # If pure-seed c=0 yielded no L1 (e.g., all non-seed roots have c>=1), retry at min(3, max_cost_pool)
+                            if any(c > 0 for c in s0_costs[:n_bfs_roots]):
+                                l1_e = _expand_bfs(0, n_bfs_roots, 0, n_bfs_roots, 1, min(3, max_cost_pool), max_n_native)
+                            if l1_e <= n_0:
+                                return {}
                         s1_gpu = cp.ascontiguousarray(dict_vals[n_0:l1_e])
-                        l2_e = _expand_bfs(n_0, l1_e, 0, n_bfs_roots, 0, min(2, max_cost_pool), max_n_native)
+                        # Cross non-zero-cost committed/anchor hubs in [0, n_bfs_roots) with seeds & other hubs cleanly
+                        l1_hub_e = l1_e
+                        has_hub_roots = any(c > 0 for c in s0_costs[:n_bfs_roots])
+                        if has_hub_roots and max_cost_pool >= 2 and l1_e < max_n_native:
+                            hub_cap = min(max_n_native, max(32_768, int(max_n_native * 0.12)))
+                            l1_hub_e = _expand_bfs(0, n_bfs_roots, 0, n_bfs_roots, 1, min(4, max_cost_pool), hub_cap)
+                        l2_e = _expand_bfs(n_0, l1_hub_e, 0, n_bfs_roots, 0, min(max_cost_pool, 4 if has_hub_roots else 2), max_n_native)
                         l3_e = l2_e
                         if max_cost_pool >= 3 and l3_e < max_n_native:
                             _expand_bfs(n_0, l1_e, n_0, l1_e, 1, 3, int(max_n_native * 0.45))
@@ -2860,7 +2888,11 @@ def _gpu_probe_queries(
                         except Exception:
                             pass
 
-                        y_arr, yc_arr = _build_y_bank(cp, pool_gpu, cost_gpu, s0_gpu, s1_gpu, eff_max_y, y_shard_offset, sh_u, tag_mask)
+                        y_arr, yc_arr = _build_y_bank(
+                            cp, pool_gpu, cost_gpu, s0_gpu, s1_gpu, eff_max_y, y_shard_offset, sh_u, tag_mask,
+                            s0_costs_gpu=s0_costs_g,
+                        )
+                        del s0_costs_g
                         n_y = int(len(y_arr))
                         if n_y == 0:
                             return {}
@@ -3447,6 +3479,7 @@ def _gpu_probe_queries(
                                     pref_tp = list(rm)
                                     tail_list_tp = ([("*", T_i, mv, prod)] if mv > 1 else []) + [("+" if T_j > prod else "-", prod, diff, T_j)]
                                     s2_items.append((T_j, 24, diff, len(pref_tp) + len(tail_list_tp), pref_tp, tail_list_tp, True))
+                            tp_vals_g = tp_mvals_g = tp_mcost_g = tp_best_g = tp_rem_g = None
 
                         def _extract_shrinking_residuals(rem_host_arr, parents_meta) -> list[tuple[int, int, int, list[tuple[str, int, int, int]], list[tuple[str, int, int, int]], bool]]:
                             # parents_meta[i] = (tv_out, gate_c, cur_v, base_c, pref_edges, tail_suffix, is_tpair, slots_per_parent, q_tuples_slice)
@@ -3551,8 +3584,28 @@ def _gpu_probe_queries(
                         for hop_idx in range(eff_hops):
                             if not cur_hop_items:
                                 break
-                            cur_hop_items.sort(key=lambda it: (1 if it[6] else 0, it[3], it[2].bit_length()))
-                            cur_hop_items = cur_hop_items[:512]
+                            tp_hops = [it for it in cur_hop_items if it[6]]
+                            std_by_t: dict[int, list] = defaultdict(list)
+                            for it in cur_hop_items:
+                                if it[6]:
+                                    continue
+                                if out_topk is None and it[0] in results and results[it[0]][0] <= it[3] + 2:
+                                    continue
+                                std_by_t[it[0]].append(it)
+                            sel_hops: list = []
+                            rem_fill: list = []
+                            per_t_quota = max(4, min(16, 640 // max(1, len(std_by_t)))) if std_by_t else 0
+                            for lst_h in std_by_t.values():
+                                lst_h.sort(key=lambda it: (it[3], it[2].bit_length()))
+                                sel_hops.extend(lst_h[:per_t_quota])
+                                rem_fill.extend(lst_h[per_t_quota : per_t_quota + 8])
+                            rem_fill.sort(key=lambda it: (it[3], it[2].bit_length()))
+                            tp_hops.sort(key=lambda it: (it[3], it[2].bit_length()))
+                            sel_hops.extend(tp_hops[:128])
+                            if len(sel_hops) < 768 and rem_fill:
+                                sel_hops.extend(rem_fill[: 768 - len(sel_hops)])
+                            sel_hops.sort(key=lambda it: (it[3], it[2].bit_length(), 1 if it[6] else 0))
+                            cur_hop_items = sel_hops[:1024]
                             next_hop_items: list[tuple[int, int, int, int, list[tuple[str, int, int, int]], list[tuple[str, int, int, int]], bool]] = []
                             need_next_hop = (hop_idx + 1) < eff_hops
                             # Process up to 512 top shrinking residuals cleanly in one compact GPU pass
@@ -3643,6 +3696,12 @@ def _gpu_probe_queries(
                                     if len(clean_k) >= 32:
                                         break
                                 out_topk[tv_k] = clean_k
+
+                        best_gpu = topk_gpu = rem_slots_gpu = None
+                        try:
+                            cp.get_default_memory_pool().free_all_blocks()
+                        except Exception:
+                            pass
 
                         # GPU 2-Hop Backward Target-Cone MITM Probe (`k_backward_cone_probe`)
                         if k_back is not None and len(target_queries) > 0:
@@ -3765,8 +3824,10 @@ def _gpu_probe_queries(
                                 if not prio_hq:
                                     prio_hq = [cq for cq in target_queries if 0 < cq[0] <= vl]
                                 prio_hq.sort(key=lambda cq: (-int(cq[1]), -cq[0].bit_length()))
-                                hb_tgts = [cq[0] for cq in prio_hq[:128]]
-                                hb_gates = {cq[0]: int(cq[1]) for cq in prio_hq[:128]}
+                                n_lanes_max = 1 if vl >= (1 << 61) else (4 if vl >= (1 << 60) else 16)
+                                max_hb_tot = (min(64, n_lanes_max * 2) if n_lanes_max >= 16 else (n_lanes_max * 4 if n_lanes_max >= 4 else 6))
+                                hb_tgts_all = [cq[0] for cq in prio_hq[:max_hb_tot]]
+                                hb_gates = {cq[0]: int(cq[1]) for cq in prio_hq[:max_hb_tot]}
                                 hb_m_cands: list[int] = [int(v) for v in s0 if 2 <= v <= 100_000]
                                 hb_m_cands.extend([int(v) for v in s0 if v > 100_000][:256])
                                 if len(hb_m_cands) < 1024:
@@ -3776,7 +3837,7 @@ def _gpu_probe_queries(
                                     if len(hb_m_cands) < 256 and n_y > 0:
                                         hb_m_cands.extend(int(v) for v in cp.asnumpy(y_arr[:256]) if 2 <= int(v) <= 1_000_000)
                                 hb_m_uniq = sorted({v for v in hb_m_cands if 2 <= v <= vl})[:1024]
-                                if hb_tgts and hb_m_uniq:
+                                if hb_tgts_all and hb_m_uniq:
                                     hm_np = np.array(hb_m_uniq, dtype=np.uint64)
                                     hm_pos = cp.clip(cp.searchsorted(pool_gpu, cp.asarray(hm_np)), 0, n_pool - 1)
                                     hm_fv = cp.asnumpy(pool_gpu[hm_pos])
@@ -3787,7 +3848,6 @@ def _gpu_probe_queries(
                                     ]
                                     hb_mults.sort(key=lambda it: (it[1], it[0]))
                                     if hb_mults:
-                                        n_ht_t = len(hb_tgts)
                                         n_hm = len(hb_mults)
                                         b_free_now = int(safe_vram)
                                         if callable(mem_info_fn):
@@ -3809,7 +3869,6 @@ def _gpu_probe_queries(
                                             max_b = 20_000
                                         b_ht_cap = 1 << b_ht_pow
                                         b_mask = np.uint64(b_ht_cap - 1)
-                                        hb_t_g = cp.asarray(np.array(hb_tgts, dtype=np.uint64))
                                         hb_mv_g = cp.asarray(np.array([x[0] for x in hb_mults], dtype=np.uint64))
                                         hb_mc_g = cp.asarray(np.array([x[1] for x in hb_mults], dtype=np.uint8))
                                         ht_bk_g = cp.zeros(b_ht_cap, dtype=cp.uint64)
@@ -3817,161 +3876,174 @@ def _gpu_probe_queries(
                                         b_vals_g = cp.zeros(max_b, dtype=cp.uint64)
                                         b_meta_g = cp.zeros(max_b, dtype=cp.uint64)
                                         b_cnt_g = cp.zeros(1, dtype=cp.uint32)
-                                        tot_d1 = n_ht_t * n_hm
-                                        k_bd1(
-                                            ((tot_d1 + blk - 1) // blk,), (blk,),
-                                            (
-                                                hb_t_g, np.uint32(n_ht_t), hb_mv_g, hb_mc_g, np.uint32(n_hm),
-                                                np.uint64(vl), ht_bk_g, ht_bs_g, b_mask,
-                                                b_vals_g, b_meta_g, b_cnt_g, np.uint32(max_b),
-                                            ),
-                                        )
-                                        n_d1 = min(int(b_cnt_g.item()), max_b)
-                                        if n_d1 > 0 and max_b > n_d1 + 1024:
-                                            n_m2 = min(n_hm, 420 if max_b >= 8_000_000 else 320)
-                                            d1_lim = min(n_d1, 48_000 if max_b >= 8_000_000 else 32_000)
-                                            tot_d2 = d1_lim * n_m2
-                                            k_bd2(
-                                                ((tot_d2 + blk - 1) // blk,), (blk,),
+                                        meet_best_g = cp.empty(n_lanes_max * 16, dtype=cp.uint64)
+                                        for hb_off in range(0, len(hb_tgts_all), n_lanes_max):
+                                            hb_batch = hb_tgts_all[hb_off : hb_off + n_lanes_max]
+                                            n_ht_t = len(hb_batch)
+                                            if hb_off > 0:
+                                                ht_bk_g.fill(0)
+                                                ht_bs_g.fill(0)
+                                                b_cnt_g.fill(0)
+                                            meet_slice = meet_best_g[: n_ht_t * 16]
+                                            meet_slice.fill(np.uint64(0xFFFFFFFFFFFFFFFF))
+                                            hb_t_g = cp.asarray(np.array(hb_batch, dtype=np.uint64))
+                                            tot_d1 = n_ht_t * n_hm
+                                            k_bd1(
+                                                ((tot_d1 + blk - 1) // blk,), (blk,),
                                                 (
-                                                    np.uint32(0), np.uint32(d1_lim), hb_mv_g, hb_mc_g, np.uint32(n_m2),
+                                                    hb_t_g, np.uint32(n_ht_t), hb_mv_g, hb_mc_g, np.uint32(n_hm),
                                                     np.uint64(vl), ht_bk_g, ht_bs_g, b_mask,
                                                     b_vals_g, b_meta_g, b_cnt_g, np.uint32(max_b),
                                                 ),
                                             )
-                                        n_b = min(int(b_cnt_g.item()), max_b)
-                                        if n_b > 0:
-                                            meet_best_g = cp.asarray(np.full(n_ht_t * 16, np.uint64(0xFFFFFFFFFFFFFFFF), dtype=np.uint64))
-                                            hb_lanes = 1 if vl >= (1 << 61) else (min(4, n_ht_t) if vl >= (1 << 60) else min(16, n_ht_t))
+                                            del hb_t_g
+                                            n_d1 = min(int(b_cnt_g.item()), max_b)
+                                            if n_d1 > 0 and max_b > n_d1 + 1024:
+                                                n_m2 = min(n_hm, 420 if max_b >= 8_000_000 else 320)
+                                                d1_lim = min(n_d1, 48_000 if max_b >= 8_000_000 else 32_000)
+                                                tot_d2 = d1_lim * n_m2
+                                                k_bd2(
+                                                    ((tot_d2 + blk - 1) // blk,), (blk,),
+                                                    (
+                                                        np.uint32(0), np.uint32(d1_lim), hb_mv_g, hb_mc_g, np.uint32(n_m2),
+                                                        np.uint64(vl), ht_bk_g, ht_bs_g, b_mask,
+                                                        b_vals_g, b_meta_g, b_cnt_g, np.uint32(max_b),
+                                                    ),
+                                                )
+                                            n_b = min(int(b_cnt_g.item()), max_b)
+                                            if n_b <= 0:
+                                                continue
+                                            hb_lanes = min(n_lanes_max, n_ht_t)
                                             k_fmb(
                                                 ((n_pool + blk - 1) // blk,), (blk,),
                                                 (
                                                     pool_gpu, cost_gpu, np.uint32(n_pool),
                                                     ht_bk_g, ht_bs_g, b_mask, b_meta_g, np.uint32(n_b),
-                                                    np.uint32(hb_lanes), meet_best_g,
+                                                    np.uint32(hb_lanes), meet_slice,
                                                 ),
                                             )
-                                            meet_h = cp.asnumpy(meet_best_g)
+                                            meet_h = cp.asnumpy(meet_slice)
                                             hit_pks = [int(pk) for pk in meet_h if int(pk) != 0xFFFFFFFFFFFFFFFF]
-                                            if hit_pks:
-                                                need_slots = sorted({pk & 0xFFFFFF for pk in hit_pks if (pk & 0xFFFFFF) < n_b})
-                                                slot_idx_g = cp.asarray(np.array(need_slots, dtype=np.int64))
-                                                sl_vals_h = cp.asnumpy(b_vals_g[slot_idx_g])
-                                                sl_meta_h = cp.asnumpy(b_meta_g[slot_idx_g])
-                                                del slot_idx_g
-                                                b_slot_map = {sl: (int(vv), int(mm)) for sl, vv, mm in zip(need_slots, sl_vals_h, sl_meta_h)}
-                                                par_slots = sorted({
-                                                    (mm >> 8) & 0xFFFFFF for _, (_, mm) in b_slot_map.items()
-                                                    if ((mm >> 48) & 3) == 2 and ((mm >> 8) & 0xFFFFFF) < n_b and ((mm >> 8) & 0xFFFFFF) not in b_slot_map
-                                                })
-                                                if par_slots:
-                                                    p_idx_g = cp.asarray(np.array(par_slots, dtype=np.int64))
-                                                    pv_h = cp.asnumpy(b_vals_g[p_idx_g])
-                                                    pm_h = cp.asnumpy(b_meta_g[p_idx_g])
-                                                    del p_idx_g
-                                                    for sl, vv, mm in zip(par_slots, pv_h, pm_h):
-                                                        b_slot_map[sl] = (int(vv), int(mm))
+                                            if not hit_pks:
+                                                continue
+                                            need_slots = sorted({pk & 0xFFFFFF for pk in hit_pks if (pk & 0xFFFFFF) < n_b})
+                                            slot_idx_g = cp.asarray(np.array(need_slots, dtype=np.int64))
+                                            sl_vals_h = cp.asnumpy(b_vals_g[slot_idx_g])
+                                            sl_meta_h = cp.asnumpy(b_meta_g[slot_idx_g])
+                                            del slot_idx_g
+                                            b_slot_map = {sl: (int(vv), int(mm)) for sl, vv, mm in zip(need_slots, sl_vals_h, sl_meta_h)}
+                                            par_slots = sorted({
+                                                (mm >> 8) & 0xFFFFFF for _, (_, mm) in b_slot_map.items()
+                                                if ((mm >> 48) & 3) == 2 and ((mm >> 8) & 0xFFFFFF) < n_b and ((mm >> 8) & 0xFFFFFF) not in b_slot_map
+                                            })
+                                            if par_slots:
+                                                p_idx_g = cp.asarray(np.array(par_slots, dtype=np.int64))
+                                                pv_h = cp.asnumpy(b_vals_g[p_idx_g])
+                                                pm_h = cp.asnumpy(b_meta_g[p_idx_g])
+                                                del p_idx_g
+                                                for sl, vv, mm in zip(par_slots, pv_h, pm_h):
+                                                    b_slot_map[sl] = (int(vv), int(mm))
 
-                                                def _back_step_edge(mode: int, m_val: int, u_prev: int, u_next: int) -> Optional[tuple[str, int, int, int]]:
-                                                    if mode == 0 and u_prev == u_next + m_val:
-                                                        return ("-", u_prev, m_val, u_next)
-                                                    if mode == 1 and u_prev + m_val == u_next:
-                                                        return ("+", u_prev, m_val, u_next)
-                                                    if mode == 2 and m_val > u_prev and m_val - u_prev == u_next:
-                                                        return ("-", m_val, u_prev, u_next)
-                                                    if mode == 3 and m_val > 1 and u_prev * m_val == u_next:
-                                                        return ("*", u_prev, m_val, u_next)
-                                                    if mode == 4 and m_val > 1 and (u_prev % m_val) == 0 and (u_prev // m_val) == u_next:
-                                                        return ("/", u_prev, m_val, u_next)
-                                                    return None
+                                            def _back_step_edge(mode: int, m_val: int, u_prev: int, u_next: int) -> Optional[tuple[str, int, int, int]]:
+                                                if mode == 0 and u_prev == u_next + m_val:
+                                                    return ("-", u_prev, m_val, u_next)
+                                                if mode == 1 and u_prev + m_val == u_next:
+                                                    return ("+", u_prev, m_val, u_next)
+                                                if mode == 2 and m_val > u_prev and m_val - u_prev == u_next:
+                                                    return ("-", m_val, u_prev, u_next)
+                                                if mode == 3 and m_val > 1 and u_prev * m_val == u_next:
+                                                    return ("*", u_prev, m_val, u_next)
+                                                if mode == 4 and m_val > 1 and (u_prev % m_val) == 0 and (u_prev // m_val) == u_next:
+                                                    return ("/", u_prev, m_val, u_next)
+                                                return None
 
-                                                hb_decoded = []
-                                                hb_recon: list[int] = []
-                                                hit_pis = sorted({(pk >> 24) & 0xFFFFFFF for pk in hit_pks if ((pk >> 24) & 0xFFFFFFF) < n_pool})
-                                                pi_val_map = (
-                                                    dict(zip(hit_pis, [int(x) for x in cp.asnumpy(pool_gpu[cp.asarray(np.array(hit_pis, dtype=np.int64))])]))
-                                                    if hit_pis else {}
-                                                )
-                                                for pk in hit_pks:
-                                                    pi = (pk >> 24) & 0xFFFFFFF
-                                                    sl = pk & 0xFFFFFF
-                                                    if pi >= n_pool or sl not in b_slot_map:
+                                            hb_decoded = []
+                                            hb_recon: list[int] = []
+                                            hit_pis = sorted({(pk >> 24) & 0xFFFFFFF for pk in hit_pks if ((pk >> 24) & 0xFFFFFFF) < n_pool})
+                                            pi_val_map = (
+                                                dict(zip(hit_pis, [int(x) for x in cp.asnumpy(pool_gpu[cp.asarray(np.array(hit_pis, dtype=np.int64))])]))
+                                                if hit_pis else {}
+                                            )
+                                            for pk in hit_pks:
+                                                pi = (pk >> 24) & 0xFFFFFFF
+                                                sl = pk & 0xFFFFFF
+                                                if pi >= n_pool or sl not in b_slot_map:
+                                                    continue
+                                                v_fwd = pi_val_map.get(pi, -1)
+                                                b_val, b_m = b_slot_map[sl]
+                                                if v_fwd != b_val:
+                                                    continue
+                                                ti_h = (b_m >> 50) & 0xFF
+                                                hop_h = (b_m >> 48) & 3
+                                                mode_h = (b_m >> 44) & 0xF
+                                                mi_h = (b_m >> 32) & 0xFFF
+                                                par_h = (b_m >> 8) & 0xFFFFFF
+                                                if ti_h >= n_ht_t or mi_h >= n_hm:
+                                                    continue
+                                                Tv = hb_batch[ti_h]
+                                                m_cur = hb_mults[mi_h][0]
+                                                if hop_h == 1:
+                                                    e1 = _back_step_edge(mode_h, m_cur, v_fwd, Tv)
+                                                    if e1 is not None:
+                                                        hb_decoded.append((Tv, [v_fwd, m_cur], [e1]))
+                                                        hb_recon.extend((v_fwd, m_cur))
+                                                elif hop_h == 2 and par_h in b_slot_map:
+                                                    u1_val, p_meta = b_slot_map[par_h]
+                                                    p_mode = (p_meta >> 44) & 0xF
+                                                    p_mi = (p_meta >> 32) & 0xFFF
+                                                    p_ti = (p_meta >> 50) & 0xFF
+                                                    if p_ti == ti_h and p_mi < n_hm:
+                                                        m_par = hb_mults[p_mi][0]
+                                                        e1 = _back_step_edge(mode_h, m_cur, v_fwd, u1_val)
+                                                        e2 = _back_step_edge(p_mode, m_par, u1_val, Tv)
+                                                        if e1 is not None and e2 is not None:
+                                                            hb_decoded.append((Tv, [v_fwd, m_cur, m_par], [e1, e2]))
+                                                            hb_recon.extend((v_fwd, m_cur, m_par))
+                                            if hb_recon:
+                                                _reconstruct_batch(hb_recon)
+                                                for Tv, need_parts, tail_e in hb_decoded:
+                                                    part_recs = [memo_val_recs.get(vp) for vp in need_parts]
+                                                    if any(pr is None for pr in part_recs):
                                                         continue
-                                                    v_fwd = pi_val_map.get(pi, -1)
-                                                    b_val, b_m = b_slot_map[sl]
-                                                    if v_fwd != b_val:
-                                                        continue
-                                                    ti_h = (b_m >> 50) & 0xFF
-                                                    hop_h = (b_m >> 48) & 3
-                                                    mode_h = (b_m >> 44) & 0xF
-                                                    mi_h = (b_m >> 32) & 0xFFF
-                                                    par_h = (b_m >> 8) & 0xFFFFFF
-                                                    if ti_h >= n_ht_t or mi_h >= n_hm:
-                                                        continue
-                                                    Tv = hb_tgts[ti_h]
-                                                    m_cur = hb_mults[mi_h][0]
-                                                    if hop_h == 1:
-                                                        e1 = _back_step_edge(mode_h, m_cur, v_fwd, Tv)
-                                                        if e1 is not None:
-                                                            hb_decoded.append((Tv, [v_fwd, m_cur], [e1]))
-                                                            hb_recon.extend((v_fwd, m_cur))
-                                                    elif hop_h == 2 and par_h in b_slot_map:
-                                                        u1_val, p_meta = b_slot_map[par_h]
-                                                        p_mode = (p_meta >> 44) & 0xF
-                                                        p_mi = (p_meta >> 32) & 0xFFF
-                                                        p_ti = (p_meta >> 50) & 0xFF
-                                                        if p_ti == ti_h and p_mi < n_hm:
-                                                            m_par = hb_mults[p_mi][0]
-                                                            e1 = _back_step_edge(mode_h, m_cur, v_fwd, u1_val)
-                                                            e2 = _back_step_edge(p_mode, m_par, u1_val, Tv)
-                                                            if e1 is not None and e2 is not None:
-                                                                hb_decoded.append((Tv, [v_fwd, m_cur, m_par], [e1, e2]))
-                                                                hb_recon.extend((v_fwd, m_cur, m_par))
-                                                if hb_recon:
-                                                    _reconstruct_batch(hb_recon)
-                                                    for Tv, need_parts, tail_e in hb_decoded:
-                                                        part_recs = [memo_val_recs.get(vp) for vp in need_parts]
-                                                        if any(pr is None for pr in part_recs):
-                                                            continue
-                                                        seq_h: list[tuple[str, int, int, int]] = []
-                                                        seen_h = set(s0_set)
-                                                        for pr in part_recs:
-                                                            for st in pr:  # type: ignore[union-attr]
-                                                                if st[3] not in seen_h:
-                                                                    seen_h.add(st[3])
-                                                                    seq_h.append(st)
-                                                        for st in tail_e:
+                                                    seq_h: list[tuple[str, int, int, int]] = []
+                                                    seen_h = set(s0_set)
+                                                    for pr in part_recs:
+                                                        for st in pr:  # type: ignore[union-attr]
                                                             if st[3] not in seen_h:
                                                                 seen_h.add(st[3])
                                                                 seq_h.append(st)
-                                                        avail_h = set(s0_set)
-                                                        ok_h = True
-                                                        for sop, sa, sb, srv in seq_h:
-                                                            if sa not in avail_h or sb not in avail_h or apply_op(sop, sa, sb, vl) != srv:
-                                                                ok_h = False
-                                                                break
-                                                            avail_h.add(srv)
-                                                        if ok_h and Tv in avail_h and seq_h:
-                                                            g_cap = hb_gates.get(Tv, 60)
-                                                            if len(seq_h) < g_cap:
-                                                                prev_r = results.get(Tv)
-                                                                if prev_r is None or len(seq_h) < prev_r[0]:
-                                                                    results[Tv] = (len(seq_h), seq_h)
-                                                            if out_topk is not None:
-                                                                out_topk.setdefault(Tv, []).append((len(seq_h), seq_h))
-                                                            if out_tpair_edges is not None:
-                                                                out_tpair_edges.extend(seq_h)
+                                                    for st in tail_e:
+                                                        if st[3] not in seen_h:
+                                                            seen_h.add(st[3])
+                                                            seq_h.append(st)
+                                                    avail_h = set(s0_set)
+                                                    ok_h = True
+                                                    for sop, sa, sb, srv in seq_h:
+                                                        if sa not in avail_h or sb not in avail_h or apply_op(sop, sa, sb, vl) != srv:
+                                                            ok_h = False
+                                                            break
+                                                        avail_h.add(srv)
+                                                    if ok_h and Tv in avail_h and seq_h:
+                                                        g_cap = hb_gates.get(Tv, 60)
+                                                        if len(seq_h) < g_cap:
+                                                            prev_r = results.get(Tv)
+                                                            if prev_r is None or len(seq_h) < prev_r[0]:
+                                                                results[Tv] = (len(seq_h), seq_h)
+                                                        if out_topk is not None:
+                                                            out_topk.setdefault(Tv, []).append((len(seq_h), seq_h))
+                                                        if out_tpair_edges is not None:
+                                                            out_tpair_edges.extend(seq_h)
                             except Exception as exc_hb:
                                 diag_warn("cuda_h_back", f"H_back probe failed on GPU {dev_id}", exc_hb)
                             finally:
-                                hb_t_g = hb_mv_g = hb_mc_g = ht_bk_g = ht_bs_g = b_vals_g = b_meta_g = b_cnt_g = meet_best_g = None
+                                hb_t_g = hb_mv_g = hb_mc_g = ht_bk_g = ht_bs_g = b_vals_g = b_meta_g = b_cnt_g = meet_best_g = meet_slice = None
 
                         _record_gpu_peak_stats(dev_id, n_dict, n_y, cp)
                         return results
 
                     finally:
                         _nd_cl = locals().get('n_dict', 0)
-                        ht_gpu = dict_vals = dict_meta = d_count = s1_gpu = s0_gpu = None
+                        ht_gpu = dict_vals = dict_meta = d_count = s1_gpu = s0_gpu = s0_costs_g = None
                         dict_vals_h = dict_meta_h = pool_gpu = cost_gpu = pool_didx_h = pool_didx_gpu = None
                         y_arr = yc_arr = pivots_gpu = best_gpu = topk_gpu = rem_slots_gpu = None
                         dense_y_g = dense_yc_g = dense_best_g = near_best_g = near_rem_g = None
@@ -4348,9 +4420,11 @@ def _gpu_probe_queries(
                 base_vals, target_queries, vl,
                 max_s2=max_s2 // 2, max_y=max(32_768, max_y // 2),
                 max_base=max_base, off_rad=eff_off_rad,
+                dev_override=dev_override, y_shard_offset=y_shard_offset, multi_gpu=multi_gpu,
                 out_topk=out_topk, out_tpair_edges=out_tpair_edges, out_hubs=out_hubs,
                 tpair_targets=tpair_targets, enable_stage2=enable_stage2,
                 alt_base_vals=alt_base_vals, residual_hops=eff_hops, require_nvrtc=require_nvrtc,
+                base_costs=base_costs,
             )
         return {}
     finally:
@@ -5699,6 +5773,7 @@ def probe_persistent_gpu1_lattice(
         if kernels is None:
             return 0
         _, k_dir, k_l1, _, k_sq, k_yj, _, k_xytr, _, _ = kernels[:10]
+        k_near = kernels[14] if len(kernels) >= 15 else None
         ht_gpu = lat["ht_gpu"]
         ht_mask = lat["ht_mask"]
         shift = int(lat["shift"])
@@ -5745,18 +5820,145 @@ def probe_persistent_gpu1_lattice(
                         ht_gpu, ht_mask, np.uint32(shift), best_g, 0, 0,
                     ),
                 )
+                near_h = ()
+                if k_near is not None and n_pool >= 16:
+                    try:
+                        sentinel_near = np.uint64((99 << 56) | 0x00FFFFFFFFFFFFFF)
+                        near_best_g = cp.asarray(np.full(nq * 8, sentinel_near, dtype=np.uint64))
+                        k_near(
+                            ((((nq * 32) + blk - 1) // blk),), (blk,),
+                            (
+                                q_vals_g, q_tidx_g, q_bc_g, np.uint32(0), np.uint32(nq),
+                                pool_gpu, cost_gpu, np.uint32(n_pool),
+                                pivots_gpu, np.uint32(n_piv), np.uint32(piv_step),
+                                np.uint32(384), np.uint32(min(48, max(24, vl.bit_length()))),
+                                ht_gpu, ht_mask, np.uint32(shift),
+                                near_best_g, 0,
+                            ),
+                        )
+                        near_h = cp.asnumpy(near_best_g)
+                        del near_best_g
+                    except Exception:
+                        near_h = ()
                 best_h = cp.asnumpy(best_g)
                 del q_vals_g, q_tidx_g, q_bc_g, best_g
+
+                # Batch-decode all matched y, s1, x, and near-sum pool indices in minimal PCIe roundtrips
+                raw_lat = []
+                lat_y_idxs: set[int] = set()
+                lat_s1_idxs: set[int] = set()
+                for ti_l, raw_pk in enumerate(best_h):
+                    pk = int(raw_pk)
+                    tc = (pk >> 56) & 0xFF
+                    if tc >= 36 or (pk & 0x00FFFFFFFFFFFFFF) == 0x00FFFFFFFFFFFFFF:
+                        continue
+                    yi = (pk >> 12) & 0xFFFFFFF
+                    off_b = (pk >> 4) & 0xFF
+                    qop = pk & 0xF
+                    raw_lat.append((t_req[ti_l], yi, off_b, qop))
+                    if qop != 0:
+                        if off_b == 116:
+                            lat_s1_idxs.add(yi)
+                        else:
+                            lat_y_idxs.add(yi)
+
+                lat_y_map: dict[int, int] = {}
+                if lat_y_idxs:
+                    yl = sorted(i for i in lat_y_idxs if 0 <= i < n_y)
+                    if yl:
+                        yvh = cp.asnumpy(y_arr[cp.asarray(np.array(yl, dtype=np.int64))])
+                        lat_y_map = {idx_y: int(vy) for idx_y, vy in zip(yl, yvh)}
+                lat_s1_map: dict[int, int] = {}
+                if lat_s1_idxs:
+                    sl_l = sorted(i for i in lat_s1_idxs if 0 <= i < nl1)
+                    if sl_l:
+                        svh = cp.asnumpy(s1_gpu[cp.asarray(np.array(sl_l, dtype=np.int64))])
+                        lat_s1_map = {idx_s: int(vs) for idx_s, vs in zip(sl_l, svh)}
+
+                xy_lat_q = []
+                for idx_l, (tv, yi, off_b, qop) in enumerate(raw_lat):
+                    if qop != 0 and off_b not in (116, 117, 118):
+                        yv_u = lat_y_map.get(yi, 0)
+                        if yv_u > 1:
+                            so = (off_b - 256 - 16) if off_b >= 200 else (off_b - 16)
+                            xy_lat_q.append((idx_l, tv // yv_u, so))
+                x_lat_map: dict[int, int] = {}
+                if xy_lat_q:
+                    pos_xy = cp.asnumpy(cp.searchsorted(pool_gpu, cp.asarray(np.array([it[1] for it in xy_lat_q], dtype=np.uint64))))
+                    pidxs_l = []
+                    rmap_l = []
+                    for k_l, (idx_l, _, so) in enumerate(xy_lat_q):
+                        pi_l = int(pos_xy[k_l]) + so
+                        if 0 <= pi_l < n_pool:
+                            rmap_l.append((idx_l, len(pidxs_l)))
+                            pidxs_l.append(pi_l)
+                    if pidxs_l:
+                        xsel = cp.asnumpy(pool_gpu[cp.asarray(np.array(pidxs_l, dtype=np.int64))])
+                        for idx_l, px in rmap_l:
+                            x_lat_map[idx_l] = int(xsel[px])
+
+                near_lat_raw = []
+                near_pis_l: set[int] = set()
+                for pk_n in near_h:
+                    pk_i = int(pk_n)
+                    tc_n = (pk_i >> 58) & 0x3F
+                    if tc_n >= 36 or (pk_i & 0x00FFFFFFFFFFFFFF) == 0x00FFFFFFFFFFFFFF:
+                        continue
+                    qi_n = (pk_i >> 42) & 0xFFFF
+                    pidx_n = (pk_i >> 14) & 0xFFFFFFF
+                    sgn_n = pk_i & 1
+                    if qi_n < nq and pidx_n < n_pool:
+                        near_lat_raw.append((t_req[qi_n], pidx_n, sgn_n))
+                        near_pis_l.add(pidx_n)
+                pi_vmap_lat: dict[int, int] = {}
+                if near_pis_l:
+                    pl_s = sorted(near_pis_l)
+                    pvh = cp.asnumpy(pool_gpu[cp.asarray(np.array(pl_s, dtype=np.int64))])
+                    pi_vmap_lat = {pi_v: int(val_p) for pi_v, val_p in zip(pl_s, pvh)}
+
+                lat_cand_entries = []
+                all_lat_parts: set[int] = set()
+                for idx_l, (tv, yi, off_b, qop) in enumerate(raw_lat):
+                    yv_h = lat_s1_map.get(yi, 0) if off_b == 116 else lat_y_map.get(yi, 0)
+                    xv_h = x_lat_map.get(idx_l, 0)
+                    pt = _expand_hit_parts_and_tail(tv, yv_h, xv_h, off_b, qop, vl)
+                    if pt is not None:
+                        parts, tails = pt
+                        lat_cand_entries.append((tv, parts, tails))
+                        for vp in parts:
+                            if vp > 1 and vp not in seeds_set:
+                                all_lat_parts.add(vp)
+                for tv, pidx_n, sgn_n in near_lat_raw:
+                    xv_n = pi_vmap_lat.get(pidx_n, 0)
+                    if xv_n <= 1:
+                        continue
+                    rem_n = (tv - xv_n) if (sgn_n == 0 and tv > xv_n) else ((xv_n - tv) if (sgn_n == 1 and xv_n > tv) else 0)
+                    if 0 < rem_n <= vl:
+                        op_n = "+" if sgn_n == 0 else "-"
+                        if apply_op(op_n, xv_n, rem_n, vl) == tv:
+                            lat_cand_entries.append((tv, [xv_n, rem_n], [(op_n, xv_n, rem_n, tv)]))
+                            for vp in (xv_n, rem_n):
+                                if vp > 1 and vp not in seeds_set:
+                                    all_lat_parts.add(vp)
+
+                val_to_didx_lat: dict[int, int] = {}
+                if all_lat_parts:
+                    lp_s = sorted(all_lat_parts)
+                    pos_lp = cp.asnumpy(cp.clip(cp.searchsorted(pool_gpu, cp.asarray(np.array(lp_s, dtype=np.uint64))), 0, n_pool - 1))
+                    fv_lp = cp.asnumpy(pool_gpu[cp.asarray(pos_lp)])
+                    fd_lp = pool_didx_h[pos_lp]
+                    for ov, fv_v, di_v in zip(lp_s, fv_lp, fd_lp):
+                        if int(fv_v) == ov:
+                            val_to_didx_lat[ov] = int(di_v)
 
                 def _trace_one_lat(val: int) -> Optional[list[tuple[str, int, int, int]]]:
                     if val == 1:
                         return [("/", sv_one, sv_one, 1)] if need_one_op else []
                     if val in seeds_set:
                         return []
-                    pv = int(cp.searchsorted(pool_gpu, cp.uint64(val)).item())
-                    if pv >= n_pool or int(pool_gpu[pv].item()) != val:
+                    root_di = val_to_didx_lat.get(val)
+                    if root_di is None:
                         return None
-                    root_di = int(pool_didx_h[pv])
                     out_ops: list[tuple[str, int, int, int]] = []
                     seen_v = {1} | seeds_set
                     if need_one_op:
@@ -5793,31 +5995,7 @@ def probe_persistent_gpu1_lattice(
 
                     return out_ops if _dfs(root_di) else None
 
-                for ti_l, raw_pk in enumerate(best_h):
-                    pk = int(raw_pk)
-                    tc = (pk >> 56) & 0xFF
-                    if tc >= 36 or (pk & 0x00FFFFFFFFFFFFFF) == 0x00FFFFFFFFFFFFFF:
-                        continue
-                    tv = t_req[ti_l]
-                    yi = (pk >> 12) & 0xFFFFFFF
-                    off_b = (pk >> 4) & 0xFF
-                    qop = pk & 0xF
-                    yv_h = 0
-                    if qop != 0:
-                        if off_b == 116 and yi < len(s1_gpu):
-                            yv_h = int(s1_gpu[yi].item())
-                        elif yi < n_y:
-                            yv_h = int(y_arr[yi].item())
-                    xv_h = 0
-                    if qop != 0 and off_b not in (116, 117, 118) and yv_h > 1:
-                        so = (off_b - 256 - 16) if off_b >= 200 else (off_b - 16)
-                        pi = int(cp.searchsorted(pool_gpu, cp.uint64(tv // yv_h)).item()) + so
-                        if 0 <= pi < n_pool:
-                            xv_h = int(pool_gpu[pi].item())
-                    pt = _expand_hit_parts_and_tail(tv, yv_h, xv_h, off_b, qop, vl)
-                    if pt is None:
-                        continue
-                    parts, tails = pt
+                for tv, parts, tails in lat_cand_entries:
                     seq_l: list[tuple[str, int, int, int]] = []
                     seen_w = set(seeds_set)
                     ok_l = True
@@ -5844,7 +6022,8 @@ def probe_persistent_gpu1_lattice(
                             if out_by_target is not None:
                                 out_by_target[tv].append((len(seq_l), seq_l))
                             hits_added += 1
-    except Exception:
+    except Exception as exc_lp:
+        diag_warn("gpu_persistent_lattice_probe", f"Persistent GPU lattice probe failed on GPU {dev_id}", exc_lp)
         return hits_added
     return hits_added
 
@@ -6748,7 +6927,11 @@ def gpu_native_solve_puzzle(
                 use_multi_wave = (
                     bool(multi_gpu)
                     if multi_gpu is not None
-                    else (_GPU_MULTI_ACTIVE or is_gpu_pair_idle())
+                    else (
+                        is_gpu_pair_idle()
+                        if (_GPU_RPC_CLIENT is not None and not _GPU_SERVER_LOCAL and _GPU_RPC_CLIENT[4] is not None)
+                        else (_GPU_MULTI_ACTIVE or is_gpu_pair_idle())
+                    )
                 )
                 gpu_hits = _gpu_probe_queries(
                     basis_0, queries, vl,
@@ -6878,7 +7061,7 @@ def gpu_native_solve_puzzle(
                 return sig_d
 
             w_reserve_ratio = 0.46 if (wave == 0 and max_waves_lim >= 2 and best_prog is not None) else (0.50 if (wave == 0 and max_waves_lim >= 2) else (0.86 if wave == 1 else 1.0))
-            w_cpu_end = t_start + max(4.2, eff_t_budget * w_reserve_ratio)
+            w_cpu_end = t_start + max(min(2.4, eff_t_budget * 0.55), eff_t_budget * w_reserve_ratio)
 
             def _try_compile_defs(raw_defs: dict[int, tuple[str, int, int]], *, fast_screen: bool = False) -> None:
                 pruned = _prune_defs(raw_defs, targets)
@@ -7358,6 +7541,14 @@ def _pick_gpu_rpc_queue(target_gpu: Optional[int] = None) -> tuple[object, int, 
     return req_qs[gi], gi, busy_arr
 
 
+def _rpc_q_get(q_obj, timeout_s: float = 300.0):
+    """Fetch one item from an RPC reply queue with deadlock timeout while staying mock-compatible."""
+    try:
+        return q_obj.get(timeout=timeout_s)
+    except TypeError:
+        return q_obj.get()
+
+
 def _gpu_rpc_call(
     fn_name: str,
     payload: dict,
@@ -7370,9 +7561,24 @@ def _gpu_rpc_call(
         return None, {}
     slot_id, _, reply_qs, _, _ = _GPU_RPC_CLIENT
     q_idx = min(max(0, int(sub_slot)), len(reply_qs) - 1)
-    q_dest, _, _ = _pick_gpu_rpc_queue(target_gpu)
-    q_dest.put((int(slot_id), q_idx, fn_name, payload))
-    out_val, st_map = reply_qs[q_idx].get()
+    q_dest, gi_picked, busy_ref = _pick_gpu_rpc_queue(target_gpu)
+    try:
+        q_dest.put((int(slot_id), q_idx, fn_name, payload))
+    except Exception:
+        if busy_ref is not None:
+            try:
+                with busy_ref.get_lock():
+                    busy_ref[gi_picked] = max(0, int(busy_ref[gi_picked]) - 1)
+            except Exception:
+                pass
+        raise
+    try:
+        out_val, st_map = _rpc_q_get(reply_qs[q_idx], timeout_s=300.0)
+    except Exception as exc_get:
+        if raise_on_error:
+            raise RuntimeError(f"{fn_name} GPU RPC timed out/failed: {exc_get!r}") from exc_get
+        diag_warn("gpu_rpc_client", f"{fn_name} GPU RPC get failed", exc_get)
+        return None, {}
     if isinstance(out_val, tuple) and len(out_val) == 2 and out_val[0] == "__RPC_ERROR__":
         if raise_on_error:
             raise RuntimeError(str(out_val[1]))
@@ -7433,15 +7639,30 @@ def _gpu_rpc_probe_queries(
         if use_multi else
         [(0, _mk_payload(base_vals, y_shard_offset), dev_override)]
     )
+    dispatched_shards: list[int] = []
     for sub_i, pl, tg_gpu in shards:
-        q_dest, _, _ = _pick_gpu_rpc_queue(tg_gpu)
-        q_dest.put((int(slot_id), int(sub_i), "probe_queries", pl))
+        q_dest, gi_picked, busy_ref = _pick_gpu_rpc_queue(tg_gpu)
+        try:
+            q_dest.put((int(slot_id), int(sub_i), "probe_queries", pl))
+            dispatched_shards.append(sub_i)
+        except Exception:
+            if busy_ref is not None:
+                try:
+                    with busy_ref.get_lock():
+                        busy_ref[gi_picked] = max(0, int(busy_ref[gi_picked]) - 1)
+                except Exception:
+                    pass
+            raise
 
     merged: dict[int, tuple[int, list[tuple[str, int, int, int]]]] = {}
     rpc_errs: list[str] = []
     # Always drain every reply queue for dispatched shards before checking errors (prevents queue desync)
-    for sub_i, _, _ in shards:
-        res_pack, st_map = reply_qs[sub_i].get()
+    for sub_i in dispatched_shards:
+        try:
+            res_pack, st_map = _rpc_q_get(reply_qs[sub_i], timeout_s=300.0)
+        except Exception as exc_sh:
+            rpc_errs.append(f"shard {sub_i} timed out/failed: {exc_sh!r}")
+            continue
         merge_gpu_peak_stats(st_map)
         if isinstance(res_pack, tuple) and len(res_pack) == 2 and res_pack[0] == "__RPC_ERROR__":
             rpc_errs.append(str(res_pack[1]))

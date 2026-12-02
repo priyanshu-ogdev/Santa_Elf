@@ -2860,6 +2860,149 @@ def test_v5_degradation_fixes_pacing_u_scan_sort_and_y_bank_stratification():
     assert lo_kept >= 500, f"Expected >=50% <=31b multipliers in stratified y_arr, got {lo_kept}/{len(y_arr)}"
 
 
+def test_gpu_arch_finalization_fixes_y_costs_oom_and_rpc_timeout():
+    """Verify _build_y_bank cost clipping, OOM parameter forwarding, batched lattice probe, and RPC timeout safety."""
+    import queue
+    import sys
+    import types
+    import numpy as np
+    import src.mitm2_engine as m2
+
+    # 1. _build_y_bank must preserve seeded hub costs and clip at tag_mask (never wrap cost>=8 to 0!)
+    class _FakeCpWithClip:
+        uint64 = np.uint64
+        uint8 = np.uint8
+        int64 = np.int64
+        bool_ = np.bool_
+        @staticmethod
+        def asarray(x, dtype=None): return np.asarray(x, dtype=dtype)
+        @staticmethod
+        def arange(*a, **k): return np.arange(*a, **k)
+        @staticmethod
+        def zeros(*a, **k): return np.zeros(*a, **k)
+        @staticmethod
+        def ones(*a, **k): return np.ones(*a, **k)
+        @staticmethod
+        def empty(*a, **k): return np.empty(*a, **k)
+        @staticmethod
+        def concatenate(xs): return np.concatenate(xs)
+        @staticmethod
+        def sort(x): return np.sort(x)
+        @staticmethod
+        def searchsorted(a, v): return np.searchsorted(a, v)
+        @staticmethod
+        def ascontiguousarray(x): return np.ascontiguousarray(x)
+        @staticmethod
+        def clip(a, a_min, a_max): return np.clip(a, a_min, a_max)
+
+    pool_c = np.arange(10, 500, dtype=np.uint64)
+    cost_c = np.full(len(pool_c), 3, dtype=np.uint8)
+    s0_c = np.array([1, 2, 1001, 2002], dtype=np.uint64)
+    s0_costs_c = np.array([0, 0, 8, 12], dtype=np.uint8)
+    s1_c = np.array([4, 6], dtype=np.uint64)
+    y_out, yc_out = m2._build_y_bank(
+        _FakeCpWithClip(), pool_c, cost_c, s0_c, s1_c, 200, 0, np.uint64(3), 7,
+        s0_costs_gpu=s0_costs_c,
+    )
+    yc_map = {int(v): int(c) for v, c in zip(y_out, yc_out)}
+    assert yc_map[2] == 0 and yc_map[1001] == 7 and yc_map[2002] == 7
+
+    # 2. _rpc_q_get supports both timeout-enabled Queue and legacy zero-arg mock get()
+    rq_std = queue.Queue()
+    rq_std.put(("ok", {}))
+    assert m2._rpc_q_get(rq_std, timeout_s=1.0) == ("ok", {})
+
+    class _NoTimeoutQ:
+        def get(self):
+            return ("legacy_ok", {})
+
+    assert m2._rpc_q_get(_NoTimeoutQ(), timeout_s=1.0) == ("legacy_ok", {})
+
+    # 3. _gpu_probe_queries OOM retry preserves dev_override, y_shard_offset, multi_gpu, and base_costs
+    class _FakePool:
+        def free_all_blocks(self): return None
+        def set_limit(self, **kwargs): return None
+
+    class _FakeDev:
+        def __init__(self, dev_id=0): self.dev_id = dev_id
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    seen_s2_calls = []
+    class _FakeOOMError(RuntimeError):
+        pass
+    _FakeOOMError.__name__ = "OutOfMemoryError"
+
+    def _oom_once_zeros(*args, **kwargs):
+        if len(seen_s2_calls) == 1:
+            raise _FakeOOMError("out of memory mock")
+        return np.zeros(*args, **kwargs)
+
+    fake_cp_oom = types.SimpleNamespace(
+        uint64=np.uint64, uint32=np.uint32, uint8=np.uint8, int64=np.int64, int32=np.int32, bool_=np.bool_,
+        empty=np.empty, zeros=_oom_once_zeros, ones=np.ones, arange=np.arange,
+        asarray=lambda a, dtype=None: np.asarray(a, dtype=dtype) if dtype is not None else np.asarray(a),
+        ascontiguousarray=np.ascontiguousarray, asnumpy=np.asarray, argsort=np.argsort, sort=np.sort,
+        where=np.where, sum=np.sum, searchsorted=np.searchsorted, clip=np.clip, concatenate=np.concatenate,
+        abs=np.abs, argmin=np.argmin,
+        get_default_memory_pool=lambda: _FakePool(),
+        RawKernel=lambda src, name: (lambda *a, **kw: None),
+        cuda=types.SimpleNamespace(
+            Device=_FakeDev,
+            runtime=types.SimpleNamespace(
+                getDeviceCount=lambda: 2,
+                memGetInfo=lambda: (14_000 << 20, 15_000 << 20),
+            ),
+        ),
+    )
+
+    orig_probe_fn = m2._gpu_probe_queries
+    captured_retries = []
+
+    def _spy_probe(*a, **kw):
+        seen_s2_calls.append(kw.get("max_s2"))
+        captured_retries.append((kw.get("dev_override"), kw.get("y_shard_offset"), kw.get("multi_gpu"), kw.get("base_costs")))
+        return orig_probe_fn(*a, **kw)
+
+    orig_cp = sys.modules.get("cupy")
+    orig_has = m2.has_gpu_mitm
+    orig_gk = m2._get_cuda_mitm_kernels
+    try:
+        sys.modules["cupy"] = fake_cp_oom
+        m2.has_gpu_mitm = lambda: True
+        m2._get_cuda_mitm_kernels = lambda cp, dev: (
+            fake_cp_oom.RawKernel("", "k_ins"),
+            fake_cp_oom.RawKernel("", "k_dir"),
+            fake_cp_oom.RawKernel("", "k_l1"),
+            fake_cp_oom.RawKernel("", "k_xy"),
+            fake_cp_oom.RawKernel("", "k_sq"),
+            fake_cp_oom.RawKernel("", "k_yj"),
+            fake_cp_oom.RawKernel("", "k_bfs"),
+            fake_cp_oom.RawKernel("", "k_xytr"),
+            fake_cp_oom.RawKernel("", "k_tp"),
+            fake_cp_oom.RawKernel("", "k_res"),
+        )
+        m2._gpu_probe_queries = _spy_probe
+        m2._gpu_probe_queries(
+            [2, 3, 10], [(19, 12, [(19, 0, 0, 0)])], 1 << 20,
+            max_s2=40_000_000, max_y=65_536,
+            dev_override=1, y_shard_offset=1, multi_gpu=False,
+            base_costs={2: 0, 3: 0, 10: 2},
+        )
+        assert len(captured_retries) >= 2, f"Expected OOM retry, got {captured_retries}"
+        assert captured_retries[-1] == (1, 1, False, {2: 0, 3: 0, 10: 2})
+        assert seen_s2_calls[-1] == 20_000_000
+    finally:
+        m2._gpu_probe_queries = orig_probe_fn
+        m2.has_gpu_mitm = orig_has
+        m2._get_cuda_mitm_kernels = orig_gk
+        if orig_cp is None:
+            sys.modules.pop("cupy", None)
+        else:
+            sys.modules["cupy"] = orig_cp
+
+
+
 
 
 
