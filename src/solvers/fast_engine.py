@@ -633,11 +633,11 @@ static inline void univ_par_add(UnivWorkerArg *w, uint64_t v, uint32_t pa, uint3
     if (v == 0 || v > d->vl || w->local_n >= w->max_idx) return;
     int bl = bl64(v);
     if (w->bcap[bl] > 0 && w->bcnt[bl] >= w->bcap[bl]) return;
-    if (d->seen_bits_arr && v < d->seen_lim && (d->seen_bits_arr[v >> 6] & (1ULL << (v & 63U)))) return;
 
     uint64_t hv = hash64(v);
     uint32_t sh = (uint32_t)(hv >> 58) & (N_SHARDS - 1);
     if ((int)(sh % (uint32_t)w->n_threads) != w->tid) return;
+    if (d->seen_bits_arr && v < d->seen_lim && (d->seen_bits_arr[v >> 6] & (1ULL << (v & 63U)))) return;
 
     uint32_t sb = sh << d->shard_shift;
     uint32_t sm = d->shard_mask;
@@ -924,6 +924,9 @@ EXPORT void* fe_univ_alloc_shared(uint32_t cap, uint32_t ht_pow) {
 
     void *mem = mmap(NULL, tot, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (mem == MAP_FAILED) return NULL;
+#ifdef MADV_HUGEPAGE
+    madvise(mem, tot, MADV_HUGEPAGE);
+#endif
     uint8_t *ptr = (uint8_t *)mem;
     BigDict *d = (BigDict *)ptr;
     memset(d, 0, sizeof(BigDict));

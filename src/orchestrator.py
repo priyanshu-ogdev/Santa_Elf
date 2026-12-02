@@ -359,7 +359,7 @@ def _solve_puzzle_with_telemetry(
                 sa_threads=_effective_worker_threads(sa_threads),
                 skip_internal_gpu=bool(use_gpu),
                 max_time_s=(
-                    max(2.0, policy.dag_time_budget_s * (1.85 if len(puzzle.targets) >= 16 else 1.50) * b_mult)
+                    max(2.0, policy.dag_time_budget_s * (1.35 if len(puzzle.targets) >= 16 else 1.15) * b_mult)
                     if require_gpu else None
                 ),
             )
@@ -493,18 +493,23 @@ def _solve_puzzle_with_telemetry(
             # Refresh multi-GPU collaboration flag dynamically so idle T4 pairs or tail workers collaborate
             set_gpu_multi_active(_effective_gpu_multi())
             seed_c = min((p for _, p in candidates), key=len) if candidates else None
-            eff_threads = max(2 if require_gpu else 1, _effective_worker_threads(sa_threads))
-            eff_gpu_bud = max(2.5, policy.gpu_time_budget_s * 0.72 * b_mult)
+            eff_threads = max(1, _effective_worker_threads(sa_threads))
+            eff_gpu_bud = max(2.5, policy.gpu_time_budget_s * 0.85 * b_mult)
+            eff_wmax_cap = (
+                max(policy.gpu_wave_max_cap, int(prof_w.get("gpu_mitm2_pool", policy.gpu_wave_max_cap)))
+                if policy.gpu_wave_max_cap >= 160_000_000
+                else policy.gpu_wave_max_cap
+            )
             gn_prog = gpu_native_solve_puzzle(
                 puzzle,
                 seed_prog=seed_c,
-                max_s2=max(policy.gpu_wave_max_cap, int(prof_w.get("gpu_mitm2_pool", 160_000_000))),
+                max_s2=max(eff_wmax_cap, int(prof_w.get("gpu_mitm2_pool", 160_000_000))),
                 compile_trials=96,
                 max_no_improve_waves=2,
                 extra_basis=audit.latent_hubs or None,
                 extra_recipes=combined_gpu_edges or None,
                 wave0_cap=policy.gpu_wave0_cap,
-                wave_max_cap=policy.gpu_wave_max_cap,
+                wave_max_cap=eff_wmax_cap,
                 time_budget_s=eff_gpu_bud,
                 max_saddle_cuts=policy.max_saddle_cuts,
                 cpsat_workers=eff_threads,
@@ -877,12 +882,13 @@ def run(
 
     backend_name = "Dual-T4 Saddle-MST + Tree-GBM Hybrid [multi_gpu + DAG/CP-SAT/OpenMP]" if require_gpu else "Python fallback"
     host_total_gb = 0.0
+    prof0: dict = {}
     try:
         from src.solvers.fast_engine import get_ram_telemetry, get_ram_profile
         t0_mem = get_ram_telemetry()
         host_total_gb = float(t0_mem.get("total_gb", 0.0))
+        prof0 = get_ram_profile(ram_gb)
         if verbose:
-            prof0 = get_ram_profile(ram_gb)
             if require_gpu:
                 gpu_line = ""
                 try:
@@ -939,7 +945,11 @@ def run(
         # Pre-map MAP_SHARED arena BEFORE fork() with 0 page faults; populate via multi-thread OpenMP cleanly before workers
         try:
             get_clib()
-            sh_cap = 128_000_000 if host_total_gb >= 20.0 else (96_000_000 if (cores >= 4 and (multiprocessing.cpu_count() or 4) <= 4) else 120_000_000)
+            prof_u_cap = int(prof0.get("univ_cap", 260_000_000)) if prof0 else 260_000_000
+            sh_cap = (
+                prof_u_cap if host_total_gb >= 22.0
+                else (160_000_000 if host_total_gb >= 20.0 else (96_000_000 if (cores >= 4 and (multiprocessing.cpu_count() or 4) <= 4) else 120_000_000))
+            )
             sh_rep = prepare_shared_univ_arena(ram_gb=ram_gb, max_cap=sh_cap)
             if sh_rep.get("shared"):
                 _defer_shared_u_build = True
@@ -1218,7 +1228,7 @@ def run(
                     ),
                 )
                 if _defer_shared_u_build:
-                    _u_threads_bg = min(2, max(1, host_cpus // 2))
+                    _u_threads_bg = min(4, max(2, host_cpus))
                     if verbose:
                         print(f"Populating MAP_SHARED Universal U ({_u_threads_bg} threads) concurrently with {cores} workers + Dual-T4 Servers...", flush=True)
                     import threading as _sh_threading

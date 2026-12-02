@@ -3354,6 +3354,137 @@ def test_recombiner_spill_tradeoff_bf_cone_refresh_and_wave_dedup():
         m2._hypergraph_bellman_ford_defs = orig_bf
 
 
+def test_hardware_extreme_unlock_260m_u_266m_vram_post_gpu_wave_and_fast_screen():
+    import ctypes
+    import inspect
+    import src.mitm2_engine as m2
+    import src.orchestrator as orch
+    import src.solvers.fast_engine as fe
+    from src.dag_compiler import compile_dag
+    from src.solvers import fallback
+    from src.utils import Puzzle, Instruction
+
+    # 1. Orchestrator unlocks wave_max_cap = 266_000_000 on >=48b puzzles while keeping policy invariants intact
+    p60 = Puzzle(
+        "extreme_60b", [2, 3],
+        [((1 << 58) + i * 10007) for i in range(18)],
+        (1 << 60) - 1, registers=48,
+    )
+    seed_p60 = fallback.solve(p60)
+    assert verify_program(p60, seed_p60).valid
+    seen_gn_kw = []
+    orig_has_o = orch.has_gpu_mitm
+    orig_set_m = orch.set_gpu_multi_active
+    orig_pl = orch.probe_persistent_gpu1_lattice
+    orig_de = orch.gpu_discover_puzzle_edges
+    orig_gn = orch.gpu_native_solve_puzzle
+    import src.solvers.dag_synthesizer as ds_mod
+    orig_ds = ds_mod.solve
+    try:
+        orch.has_gpu_mitm = lambda: True
+        orch.set_gpu_multi_active = lambda _v: None
+        orch.probe_persistent_gpu1_lattice = lambda *a, **k: 0
+        orch.gpu_discover_puzzle_edges = lambda *a, **k: []
+        ds_mod.solve = lambda *_a, **_k: seed_p60
+
+        def _spy_gn(puzzle, **kwargs):
+            seen_gn_kw.append(kwargs)
+            return seed_p60
+
+        orch.gpu_native_solve_puzzle = _spy_gn
+        # Force kaggle_high_ram profile check via ram_gb=32.0
+        prog_o, _ = orch._solve_puzzle_with_telemetry(p60, sa_time=0.0, ram_gb=32.0, require_gpu=True)
+        assert verify_program(p60, prog_o).valid
+        assert len(seen_gn_kw) == 1
+        assert seen_gn_kw[0]["wave0_cap"] in (112_000_000, 128_000_000)
+        assert seen_gn_kw[0]["wave_max_cap"] == 266_000_000
+        assert seen_gn_kw[0]["max_s2"] == 266_000_000
+    finally:
+        orch.has_gpu_mitm = orig_has_o
+        orch.set_gpu_multi_active = orig_set_m
+        orch.probe_persistent_gpu1_lattice = orig_pl
+        orch.gpu_discover_puzzle_edges = orig_de
+        orch.gpu_native_solve_puzzle = orig_gn
+        ds_mod.solve = orig_ds
+
+    # 2. mitm2_engine scales Wave 1 to 240M & eff_y >= 98_304 and sets post-GPU w_cpu_end cleanly
+    p58 = Puzzle("ex_w1_240", [2, 3], [101, 205, (1 << 56) + 17], (1 << 58) - 1, registers=16)
+    seed_p58 = fallback.solve(p58)
+    wave_calls = []
+    orig_has_m = m2.has_gpu_mitm
+    orig_probe_m = m2._gpu_probe_queries
+    orig_lat_m = m2.probe_persistent_gpu1_lattice
+
+    def _spy_w240(base_vals, target_queries, vl, **kwargs):
+        wave_calls.append((kwargs.get("max_s2"), kwargs.get("max_y")))
+        out_hubs = kwargs.get("out_hubs")
+        if out_hubs is not None:
+            out_hubs.append(256)
+        return {
+            256: (3, [("+", 2, 2, 4), ("*", 4, 4, 16), ("*", 16, 16, 256)]),
+        }
+
+    try:
+        m2.has_gpu_mitm = lambda: True
+        m2._gpu_probe_queries = _spy_w240
+        m2.probe_persistent_gpu1_lattice = lambda *a, **k: 0
+        opt_p58 = m2.gpu_native_solve_puzzle(
+            p58,
+            seed_prog=seed_p58,
+            max_s2=266_000_000,
+            wave0_cap=128_000_000,
+            wave_max_cap=266_000_000,
+            max_saddle_cuts=1,
+            sa_time=0.0,
+            compile_trials=16,
+            cpsat_workers=1,
+            time_budget_s=20.0,
+            multi_gpu=True,
+        )
+        assert verify_program(p58, opt_p58).valid
+        assert len(wave_calls) >= 2
+        assert wave_calls[0][0] == 128_000_000 and wave_calls[0][1] >= 65_536
+        assert wave_calls[1][0] == 240_000_000 and wave_calls[1][1] >= 98_304
+    finally:
+        m2.has_gpu_mitm = orig_has_m
+        m2._gpu_probe_queries = orig_probe_m
+        m2.probe_persistent_gpu1_lattice = orig_lat_m
+
+    gn_src = inspect.getsource(m2.gpu_native_solve_puzzle)
+    assert "t_post_gpu = time.perf_counter()" in gn_src
+    assert "[:384]" in inspect.getsource(m2._gpu_probe_queries)
+
+    # 3. dag_compiler fast_screen evaluates descending-Ershov (-ershov) without spills
+    p_reg = Puzzle("fast_ershov", [2, 3], [6, 35], 1000, registers=4)
+    defs_reg = {
+        4: ("*", 2, 2),
+        7: ("+", 4, 3),
+        5: ("+", 2, 3),
+        35: ("*", 7, 5),
+        6: ("*", 2, 3),
+    }
+    comp_reg = compile_dag(p_reg, defs_reg, n_trials=16, max_time_s=0.5)
+    assert verify_program(p_reg, comp_reg).valid
+    assert len(comp_reg) == len(defs_reg)
+
+    # 4. Compiled C99 fe_univ_create with shard-first univ_par_add (4 threads) builds cleanly
+    clib = fe.get_clib()
+    if clib is not None:
+        u_ptr = clib.fe_univ_create(ctypes.c_uint32(3_000_000), ctypes.c_uint32(23), ctypes.c_int(4))
+        assert u_ptr
+        try:
+            assert int(clib.fe_dict_size(u_ptr)) >= 200_000
+            ns = int(clib.fe_scan_size(u_ptr))
+            assert ns > 1000
+            buf = (ctypes.c_uint64 * ns)()
+            got = int(clib.fe_dict_copy_scan(u_ptr, buf))
+            assert got == ns
+            assert all(int(buf[i]) <= int(buf[i + 1]) for i in range(got - 1))
+        finally:
+            clib.fe_dict_free(u_ptr)
+
+
+
 
 
 

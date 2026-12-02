@@ -3739,10 +3739,14 @@ def _gpu_probe_queries(
                                 prio_q.sort(key=lambda cq: -int(cq[1]))
                                 bk_tgts = [cq[0] for cq in prio_q[:128]]
                                 bk_gates = {cq[0]: int(cq[1]) for cq in prio_q[:128]}
-                                bk_m_pool = [v for v in s0 if 2 <= v <= 10000][:64]
-                                if len(bk_m_pool) < 96:
-                                    bk_m_pool.extend([int(v) for v in cp.asnumpy(y_arr[:96]) if 2 <= int(v) <= 1_000_000])
-                                bk_m_uniq = sorted({int(v) for v in bk_m_pool if 2 <= int(v) <= vl})[:96]
+                                bk_m_pool = [v for v in s0 if 2 <= v <= 500_000][:128]
+                                if n_y > 0 and len(bk_m_pool) < 384:
+                                    y_step_b = max(1, n_y // 768)
+                                    y_samp_h = cp.asnumpy(y_arr[::y_step_b][:768])
+                                    bk_m_pool.extend([int(v) for v in y_samp_h if 2 <= int(v) <= min(vl, 1 << 26)])
+                                if tpair_targets:
+                                    bk_m_pool.extend([int(v) for v in tpair_targets if 2 <= int(v) <= min(vl, 1 << 26)][:32])
+                                bk_m_uniq = sorted({int(v) for v in bk_m_pool if 2 <= int(v) <= vl})[:384]
                                 if bk_tgts and bk_m_uniq:
                                     bm_np = np.array(bk_m_uniq, dtype=np.uint64)
                                     bm_pos = cp.clip(cp.searchsorted(pool_gpu, cp.asarray(bm_np)), 0, n_pool - 1)
@@ -6766,9 +6770,9 @@ def gpu_native_solve_puzzle(
     try:
         while no_improve < max(1, int(max_no_improve_waves)) and wave < max_waves_lim:
             elapsed_g = time.perf_counter() - t_start
-            if wave >= 2 and best_prog is not None and elapsed_g > eff_t_budget * 0.92:
+            if wave >= 2 and best_prog is not None and elapsed_g > eff_t_budget * (1.12 if no_improve == 0 else 0.92):
                 break
-            if wave == 1 and best_prog is not None and elapsed_g > eff_t_budget * 1.15:
+            if wave == 1 and best_prog is not None and elapsed_g > eff_t_budget * 1.25:
                 break
             if wave >= 1:
                 waves_gt0 += 1
@@ -6890,11 +6894,15 @@ def gpu_native_solve_puzzle(
             if wave == 0:
                 eff_s2 = eff_w0
             elif wave == 1 and best_prog is not None:
-                eff_s2 = min(eff_wmax, max(eff_w0, 160_000_000 if vl_bits >= 48 else eff_w0))
+                w1_tgt = (
+                    240_000_000 if (vl_bits >= 54 and eff_wmax >= 240_000_000)
+                    else (192_000_000 if (vl_bits >= 48 and eff_wmax >= 192_000_000) else 160_000_000)
+                )
+                eff_s2 = min(eff_wmax, max(eff_w0, w1_tgt if vl_bits >= 48 else eff_w0))
             else:
-                eff_s2 = min(eff_wmax, max(eff_w0, int(eff_w0 * (1.35 if wave == 2 else 1.5))))
-            base_y_w = 24_576 if vl_bits < 28 else (32_768 if vl_bits < 50 else 45_056)
-            eff_y = min(65_536, int(base_y_w * (1.0 + 0.25 * min(wave, 2))))
+                eff_s2 = eff_wmax
+            base_y_w = 24_576 if vl_bits < 28 else (36_864 if vl_bits < 50 else 65_536)
+            eff_y = min(131_072, int(base_y_w * (1.0 + 0.50 * min(wave, 2))))
             base_rad_w = 8 if vl_bits < 36 else 10
             eff_rad = min(20, base_rad_w + wave * 5)
             eff_hops = min(4, 2 + wave)
@@ -7346,8 +7354,10 @@ def gpu_native_solve_puzzle(
                     assembled_dags.append(d_raw)
                 return sig_d
 
-            w_reserve_ratio = 0.46 if (wave == 0 and max_waves_lim >= 2 and best_prog is not None) else (0.50 if (wave == 0 and max_waves_lim >= 2) else (0.86 if wave == 1 else 1.0))
-            w_cpu_end = t_start + max(min(2.4, eff_t_budget * 0.55), eff_t_budget * w_reserve_ratio)
+            t_post_gpu = time.perf_counter()
+            min_cpu_slice = min(eff_t_budget * 0.45, 2.6 if wave == 0 else (3.6 if wave == 1 else 3.0))
+            rem_wave_s = max(0.0, (t_start + eff_t_budget * (1.20 if wave == 1 else 1.05)) - t_post_gpu)
+            w_cpu_end = t_post_gpu + max(min_cpu_slice, min(6.5, rem_wave_s * 0.65))
 
             def _try_compile_defs(raw_defs: dict[int, tuple[str, int, int]], *, fast_screen: bool = False) -> None:
                 pruned = _prune_defs(raw_defs, targets)
@@ -7368,7 +7378,7 @@ def gpu_native_solve_puzzle(
                         sc_tr = min(16, max(8, compile_trials // 4))
                         cand_p = remove_dead_ops(puzzle, compile_dag(puzzle, pruned, n_trials=sc_tr, max_time_s=min(0.32, rem_c_w)))
                         rem_hi_w = w_cpu_end - time.perf_counter()
-                        if len(cand_p) <= cur_min_w + 4 and full_tr > sc_tr and rem_hi_w >= 0.35:
+                        if len(cand_p) <= cur_min_w + 12 and full_tr > sc_tr and rem_hi_w >= 0.35:
                             cand_hi = remove_dead_ops(puzzle, compile_dag(puzzle, pruned, n_trials=full_tr, max_time_s=min(1.5, rem_hi_w * 0.55)))
                             if len(cand_hi) < len(cand_p) and verify_program(puzzle, cand_hi).valid:
                                 cand_p = cand_hi
@@ -7622,7 +7632,7 @@ def gpu_native_solve_puzzle(
                     tuple((ins.op, ins.src1, ins.src2, ins.dst) for ins in p_ov)
                     for p_ov in wave_overlap_progs
                 }
-                eff_cpsat_w = max(2, int(cpsat_workers)) if cpsat_workers is not None else min(8, max(2, os.cpu_count() or 2))
+                eff_cpsat_w = max(1, int(cpsat_workers)) if cpsat_workers is not None else min(4, max(1, os.cpu_count() or 2))
                 rem_w_post = w_cpu_end - time.perf_counter()
                 if rem_w_post >= 0.35 or wave >= 1 or (max_waves_lim == 1):
                     try:

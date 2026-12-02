@@ -1144,6 +1144,8 @@ def compile_dag(
         raw_orders = [
             _mincut_target_order(targets, seeds, defs, height),
             _community_target_order(targets, seeds, defs, height, n_regs=puzzle.registers, heavy_hub_weight=3),
+            _hub_cluster_target_order(targets, seeds, defs, ershov),
+            sorted(targets, key=lambda x: (-ershov.get(x, 1), -height.get(x, 0), x)),
             sorted(targets, key=lambda x: (ershov.get(x, 1), height.get(x, 0), x)),
         ]
     else:
