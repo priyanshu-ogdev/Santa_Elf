@@ -333,10 +333,12 @@ def _solve_puzzle_with_telemetry(
                 out_edges=lat_edges_s1, out_by_target=lat_bt_s1,
             )
             lat_by_target_s1 = lat_bt_s1
-            up_w = min(40_000_000, policy.gpu_wave0_cap) if require_gpu else min(int(prof_w.get("gpu_mitm2_pool", 40_000_000)), policy.gpu_wave0_cap)
-            up_edges = gpu_discover_puzzle_edges(
-                puzzle, [], max_s2=up_w, extra_basis=audit.latent_hubs or None,
-            )
+            up_edges: list[tuple[str, int, int, int]] = []
+            if not policy.run_dag_synth:
+                up_w = min(40_000_000, policy.gpu_wave0_cap) if require_gpu else min(int(prof_w.get("gpu_mitm2_pool", 40_000_000)), policy.gpu_wave0_cap)
+                up_edges = gpu_discover_puzzle_edges(
+                    puzzle, [], max_s2=up_w, extra_basis=audit.latent_hubs or None,
+                )
             comb_s1 = sorted(lat_edges_s1) + list(up_edges or ())
             if comb_s1:
                 gpu_seed_edges = list(dict.fromkeys(gpu_seed_edges + comb_s1))
@@ -357,7 +359,7 @@ def _solve_puzzle_with_telemetry(
                 sa_threads=_effective_worker_threads(sa_threads),
                 skip_internal_gpu=bool(use_gpu),
                 max_time_s=(
-                    max(1.0, policy.dag_time_budget_s * (b_mult if b_mult != 1.0 else 1.0))
+                    max(2.0, policy.dag_time_budget_s * (1.85 if len(puzzle.targets) >= 16 else 1.50) * b_mult)
                     if require_gpu else None
                 ),
             )
@@ -492,7 +494,7 @@ def _solve_puzzle_with_telemetry(
             set_gpu_multi_active(_effective_gpu_multi())
             seed_c = min((p for _, p in candidates), key=len) if candidates else None
             eff_threads = max(2 if require_gpu else 1, _effective_worker_threads(sa_threads))
-            eff_gpu_bud = max(2.5, policy.gpu_time_budget_s * b_mult)
+            eff_gpu_bud = max(2.5, policy.gpu_time_budget_s * 0.72 * b_mult)
             gn_prog = gpu_native_solve_puzzle(
                 puzzle,
                 seed_prog=seed_c,
@@ -575,7 +577,7 @@ def _solve_puzzle_with_telemetry(
         if sig_t not in seen_tied_sigs:
             seen_tied_sigs.add(sig_t)
             uniq_tied.append((name_t, prog_t))
-            if len(uniq_tied) >= 3:
+            if len(uniq_tied) >= 2:
                 break
 
     # --- Full-DAG C++17 SetWalk / OpenMP Parallel TriWalk Compression ---
@@ -1050,6 +1052,7 @@ def run(
     arch_wins = 0
     _last_log_t = total_start
     _time_mult_holder: list[object] = [None]
+    _solve_start_holder: list[float] = [total_start]
 
     def _record_result(pid: str, prog: list[Instruction], info_d: dict) -> None:
         nonlocal running_total, total_warns, arch_wins, _univ_bg_logged, _last_log_t, done_work_weight
@@ -1062,6 +1065,7 @@ def run(
             win_counts[info_d.get("winner", "unknown")] += 1
         results[pid] = prog
         done_work_weight += float(puzzle_weights.get(pid, 10.0))
+        _init_el = max(0.0, _solve_start_holder[0] - total_start)
         tm_v = _time_mult_holder[0]
         if tm_v is not None and len(puzzles) >= 40:
             try:
@@ -1071,6 +1075,7 @@ def run(
                     time.monotonic() - total_start,
                     done_weight=done_work_weight,
                     total_weight=total_work_weight,
+                    init_elapsed_s=_init_el,
                 )
             except Exception:
                 pass
@@ -1157,6 +1162,7 @@ def run(
                         stage_times=get_diag_report().get("stage_times"),
                         win_counts=dict(win_counts),
                         saddle_stats=dict(saddle_tot),
+                        init_elapsed_s=max(0.0, _solve_start_holder[0] - total_start),
                     )
                     util_s = f" | {format_resource_utilization_summary(u_rep)}"
                 except Exception:
@@ -1199,27 +1205,6 @@ def run(
                                     f"GPU{did} Server ready ({rep_g.get('dt', 0.0):.1f}s): kernels compiled.",
                                     flush=True,
                                 )
-                if _defer_shared_u_build:
-                    _u_threads_pre = min(4, max(2, host_cpus))
-                    try:
-                        if verbose:
-                            print(f"Populating MAP_SHARED Universal U ({_u_threads_pre} threads) before worker pool so Puzzle #1..1000 start with U...", flush=True)
-                        _t_ub = time.monotonic()
-                        _info_u = populate_shared_univ_arena(n_threads=_u_threads_pre)
-                        _u_dt = time.monotonic() - _t_ub
-                        _univ_bg_res["done"] = (_info_u, _u_dt)
-                        _univ_bg_logged = True
-                        if verbose and isinstance(_info_u, dict) and _info_u.get("c99"):
-                            _tm_u = get_ram_telemetry()
-                            print(
-                                f"MAP_SHARED Universal U ready in {_u_dt:.1f}s: {int(_info_u.get('univ_size', 0)):,} nodes "
-                                f"({float(_info_u.get('univ_gb', 0.0)):.2f} GB) | RAM Used {_tm_u['used_gb']:.2f}/{_tm_u['total_gb']:.2f} GB",
-                                flush=True,
-                            )
-                    except Exception as _e_sh:
-                        _univ_bg_res["error"] = repr(_e_sh)
-                        if verbose:
-                            print(f"Warning: MAP_SHARED Universal U populate failed ({_e_sh!r}); continuing.", flush=True)
                 pool_cm = mp_ctx.Pool(
                     processes=cores,
                     initializer=_init_fork_worker,
@@ -1232,6 +1217,23 @@ def run(
                         time_mult_val,
                     ),
                 )
+                if _defer_shared_u_build:
+                    _u_threads_bg = min(2, max(1, host_cpus // 2))
+                    if verbose:
+                        print(f"Populating MAP_SHARED Universal U ({_u_threads_bg} threads) concurrently with {cores} workers + Dual-T4 Servers...", flush=True)
+                    import threading as _sh_threading
+
+                    def _bg_shared_u_populate() -> None:
+                        try:
+                            _t_ub = time.monotonic()
+                            _info_u = populate_shared_univ_arena(n_threads=_u_threads_bg)
+                            _univ_bg_res["done"] = (_info_u, time.monotonic() - _t_ub)
+                        except Exception as _e_sh:
+                            _univ_bg_res["error"] = repr(_e_sh)
+                            if verbose:
+                                print(f"Warning: MAP_SHARED Universal U populate failed ({_e_sh!r}); continuing.", flush=True)
+
+                    _sh_threading.Thread(target=_bg_shared_u_populate, name="map-shared-u-bg", daemon=True).start()
             else:
                 from src.solvers.fast_engine import release_universal_dict, detect_host_ram_gb
                 release_universal_dict()
@@ -1253,6 +1255,7 @@ def run(
                     )
                 else:
                     pool_cm = mp_ctx.Pool(processes=cores)
+            _solve_start_holder[0] = time.monotonic()
             with pool_cm as pool:
                 for pid, prog_lists, _, info_d in pool.imap_unordered(_worker, worker_args, chunksize=1):
                     _record_result(pid, [Instruction(*row) for row in prog_lists], info_d)
@@ -1275,6 +1278,7 @@ def run(
             if os.name != "nt" and require_gpu:
                 set_gpu_allow_cupy_init(True)
     else:
+        _solve_start_holder[0] = time.monotonic()
         for puzzle in work_puzzles:
             pid, prog_lists, _, info_d = _worker((puzzle, sa_time, n_starts, ram_gb, verbose, archived.get(puzzle.id), sa_threads_w, require_gpu))
             _record_result(pid, [Instruction(*row) for row in prog_lists], info_d)
@@ -1344,6 +1348,7 @@ def run(
                 stage_times=get_diag_report().get("stage_times"),
                 win_counts=dict(win_counts),
                 saddle_stats=dict(saddle_tot),
+                init_elapsed_s=max(0.0, _solve_start_holder[0] - total_start),
             )
             print("Utilization audit : " + format_resource_utilization_summary(util_rep))
         except Exception:

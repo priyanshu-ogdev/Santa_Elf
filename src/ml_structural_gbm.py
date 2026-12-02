@@ -341,30 +341,32 @@ def compute_adaptive_time_multiplier(
     target_wall_s: float = 30600.0,
     done_weight: Optional[float] = None,
     total_weight: Optional[float] = None,
+    init_elapsed_s: float = 0.0,
 ) -> float:
     """
-    Compute regime-weighted pacing multiplier `[0.50 .. 2.25]` so large full-dataset runs
+    Compute regime-weighted pacing multiplier `[0.50 .. 1.75]` so large full-dataset runs
     stay safely within Kaggle's 540m limit without falsely throttling heavy front-of-queue
-    `independent` puzzles before faster regimes run. Small runs (`< 40`) return `1.0`.
+    `independent` puzzles due to one-time startup/initialization latency. Small runs (`< 40`) return `1.0`.
     """
     if total_puzzles < 40 or done < 4 or elapsed_s <= 5.0 or target_wall_s <= 0.0:
         return 1.0
-    rem_budget = max(1.0, float(target_wall_s) - elapsed_s)
+    solve_el = max(0.5, float(elapsed_s) - max(0.0, float(init_elapsed_s)))
+    rem_budget = max(1.0, float(target_wall_s) - float(elapsed_s))
     if (
         done_weight is not None
         and total_weight is not None
         and done_weight > 0.0
         and total_weight > done_weight
     ):
-        avg_rate = elapsed_s / float(done_weight)
+        avg_rate = solve_el / float(done_weight)
         allow_rate = rem_budget / float(total_weight - done_weight)
         ratio = allow_rate / max(0.05, avg_rate)
     else:
-        avg_per = elapsed_s / float(done)
+        avg_per = solve_el / float(done)
         rem = max(1, total_puzzles - done)
         allow_per = rem_budget / float(rem)
         ratio = allow_per / max(0.25, avg_per)
-    lo_floor = 0.85 if elapsed_s < float(target_wall_s) * 0.25 else 0.50
+    lo_floor = 0.85 if solve_el < float(target_wall_s) * 0.25 else 0.50
     return max(lo_floor, min(1.75, ratio))
 
 
@@ -535,6 +537,7 @@ def analyze_resource_utilization(
     win_counts: Optional[dict[str, int]] = None,
     saddle_stats: Optional[dict[str, int]] = None,
     kaggle_limit_min: float = 540.0,
+    init_elapsed_s: float = 0.0,
 ) -> dict:
     """
     Compute live & end-of-run hardware efficiency metrics across Host RAM, CPUs, Dual-T4 VRAM,
@@ -562,7 +565,8 @@ def analyze_resource_utilization(
     t_alg = float(st.get("dag_synth", 0.0) or 0.0)
     t_rec = float(st.get("recombiner", 0.0) or 0.0) + float(st.get("postprocess", 0.0) or 0.0)
 
-    eta_min = ((elapsed_s / done) * (total_puzzles - done) / 60.0) if (0 < done < total_puzzles) else 0.0
+    solve_el = max(0.0, float(elapsed_s) - max(0.0, float(init_elapsed_s)))
+    eta_min = ((solve_el / done) * (total_puzzles - done) / 60.0) if (0 < done < total_puzzles and solve_el > 0.0) else 0.0
     proj_tot_min = (elapsed_s / 60.0) + eta_min
     margin_min = kaggle_limit_min - proj_tot_min
 

@@ -4145,8 +4145,11 @@ def _solve_u_mode(
 
     t_mode0 = time.monotonic()
     mode_span = max(0.5, t_deadline - t_mode0) if t_deadline is not None else 999.0
-    t_synth_dl = (t_mode0 + mode_span * (0.40 if compact_u else 0.44)) if t_deadline is not None else None
-    tail_reserve = min(5.5, mode_span * 0.36) if t_deadline is not None else 0.0
+    t_synth_dl = (t_mode0 + mode_span * (0.36 if compact_u else 0.38)) if t_deadline is not None else None
+    tail_reserve = (
+        min(6.2, max(2.2, mode_span * 0.38)) if (t_deadline is not None and mode_span >= 8.0)
+        else (min(3.2, mode_span * 0.32) if t_deadline is not None else 0.0)
+    )
 
     def _dl_rem(default_s: float = 999.0, min_s: float = 0.0) -> float:
         if t_deadline is None:
@@ -4944,6 +4947,8 @@ def _solve_u_mode(
         # Stage C1: Exact 2..10-target hub-neighborhood MILP re-optimization
         n_defs_now = len(cur_defs)
         c1_raw = (3.5 if compact_u else 5.5) if n_defs_now >= 250 else ((2.5 if compact_u else 4.0) if n_defs_now >= 150 else (1.5 if n_defs_now >= 60 else 1.0))
+        if t_deadline is not None:
+            c1_raw = min(c1_raw, 2.4 if compact_u else 3.0)
         c1_budget = _dl_stage(c1_raw, reserve_s=tail_reserve)
         c1_clusters = (6 if compact_u else 12) if n_defs_now >= 250 else ((6 if compact_u else 10) if n_defs_now >= 150 else (4 if compact_u else 6))
         if len(targets) >= 3 and n_defs_now >= 24 and c1_budget >= 0.30:
@@ -4984,10 +4989,10 @@ def _solve_u_mode(
         c2_base_time = float(de.profile.get("milp_time", 2.0))
         c2_edges = max(c2_base_edges, 5000 if len(cur_defs) >= 200 else (4000 if len(cur_defs) >= 120 else 2400))
         c2_time = max(c2_base_time, 4.5 if len(cur_defs) >= 200 else (3.0 if len(cur_defs) >= 120 else 1.5))
-        if compact_u or (t_deadline is not None and mode_span <= 16.0):
-            c2_time = min(c2_time, 1.5)
+        if compact_u or (t_deadline is not None and mode_span <= 24.0):
+            c2_time = min(c2_time, 1.8)
         pre_c2_defs = None
-        _post_c2_reserve = min(4.8, tail_reserve * 0.68) if t_deadline is not None else 0.0
+        _post_c2_reserve = min(5.4, tail_reserve * 0.72) if t_deadline is not None else 0.0
         c2_run_bud = _dl_stage(c2_time, reserve_s=_post_c2_reserve)
         if c2_run_bud >= 0.40 and not _past_dl(2.2):
             milp_defs = _hypergraph_colgen(
@@ -5004,11 +5009,18 @@ def _solve_u_mode(
                 pre_c2_defs = cur_defs
                 cur_defs = milp_defs
 
-        eff_n_trials = min(16, n_trials) if _past_dl(0.8) else n_trials
-        _e_tail_res = min(2.0, tail_reserve * 0.34) if (t_deadline is not None and so_budget > 0.0 and len(cur_defs) >= 80) else (0.5 if t_deadline is not None else 0.0)
-        _comp_bud0 = _dl_stage(3.4 if eff_n_trials > 24 else 0.45, reserve_s=_e_tail_res) if t_deadline is not None else None
-        if _comp_bud0 is not None and _comp_bud0 < 0.45:
-            _comp_bud0 = _dl_rem(2.0 if eff_n_trials > 24 else 0.40, 0.30)
+        _e_tail_res = min(1.6, tail_reserve * 0.26) if (t_deadline is not None and so_budget > 0.0 and len(cur_defs) >= 80) else (0.5 if t_deadline is not None else 0.0)
+        if t_deadline is not None:
+            _comp_target_b = 4.5 if len(cur_defs) >= 200 else 3.6
+            _comp_min_b = 2.6 if (len(cur_defs) >= 200 and mode_span >= 12.0) else 1.6
+            _comp_bud0 = _dl_stage(_comp_target_b, reserve_s=_e_tail_res)
+            if len(cur_defs) >= 80 and mode_span >= 8.0 and _comp_bud0 < _comp_min_b:
+                _comp_bud0 = max(_comp_min_b, _dl_rem(_comp_target_b, _comp_min_b))
+            elif _comp_bud0 < 0.45:
+                _comp_bud0 = _dl_rem(1.8, 0.35)
+        else:
+            _comp_bud0 = None
+        eff_n_trials = n_trials if (_comp_bud0 is None or _comp_bud0 >= 1.2) else min(24, n_trials)
         best_prog = remove_dead_ops(puzzle, compile_dag(puzzle, cur_defs, n_trials=eff_n_trials, max_time_s=_comp_bud0))
         if len(best_prog) > len(cur_defs) and _dl_stage(0.5, reserve_s=_e_tail_res) >= 0.35:
             tested_dags = [cur_defs]
@@ -5359,12 +5371,22 @@ def solve(
     if not targets:
         return []
 
-    t_solve_dl = (time.monotonic() + float(max_time_s)) if max_time_s is not None else None
-    t_dl_mode0 = (time.monotonic() + max(1.8, float(max_time_s) * 0.54)) if (max_time_s is not None and float(max_time_s) > 3.5) else t_solve_dl
+    t_enter = time.monotonic()
 
     with DictEngine(puzzle, force_python=force_python, ram_gb=ram_gb) as de:
         has_univ = de.univ_ctx is not None
         de.set_allow_univ(False)
+        de_dt = time.monotonic() - t_enter
+        if max_time_s is not None:
+            # Exclude up to 5s of high-RAM D_local+P2 allocation overhead on real multi-second solves
+            # while keeping short deadline tests (< 6s) strictly bounded end-to-end.
+            pad_s = min(5.0, de_dt * 0.85) if float(max_time_s) >= 6.0 else 0.0
+            t_solve_dl = t_enter + float(max_time_s) + pad_s
+            rem_synth = max(1.0, t_solve_dl - time.monotonic())
+            t_dl_mode0 = (time.monotonic() + max(1.8, rem_synth * 0.62)) if rem_synth > 3.5 else t_solve_dl
+        else:
+            t_solve_dl = None
+            t_dl_mode0 = None
         latent_roots = _discover_latent_roots(targets, de.vl)
         bidir_hubs = de.discover_bidir_hubs(targets, K=6)
         shared_muls = de.discover_shared_muls(targets, K=8)
@@ -5394,7 +5416,7 @@ def solve(
         u_prog = None
         u_true_variants: list[dict[int, tuple[str, int, int]]] = []
         u_true_progs: list[list[Instruction]] = []
-        if has_univ and (t_solve_dl is None or time.monotonic() + 1.2 < t_solve_dl) and (
+        if has_univ and (t_solve_dl is None or time.monotonic() + (4.2 if (max_time_s is not None and float(max_time_s) >= 8.0) else 1.2) < t_solve_dl) and (
             best_prog is None
             or (len(best_prog) / max(1, len(targets))) >= 3.75
             or puzzle_aff >= 0.15

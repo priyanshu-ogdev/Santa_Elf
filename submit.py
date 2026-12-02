@@ -1997,6 +1997,16 @@ def compile_dag(
             if best_prog is not None and len(best_prog) == optimal_len:
                 break
 
+    if best_prog is not None and len(best_prog) > optimal_len and best_sched is not None and not _past_comp_dl():
+        for _sr_init, _fd_init in ((True, False), (False, True), (True, True)):
+            if not _fd_init or seeds:
+                try:
+                    _p_early = _allocate_schedule(puzzle, best_sched, defs, soft_remat=_sr_init, free_dead_seeds=_fd_init)
+                    if len(_p_early) < len(best_prog):
+                        best_prog = _p_early
+                except RuntimeError:
+                    pass
+
     # Fast flat-array liveness Simulated Annealing pre-search + exact-allocator hill-climbing
     sa_pool: list[tuple[list[int], dict[int, int]]] = []
     if best_prog is not None and len(best_prog) > optimal_len and len(targets) > 2 and n_trials > 0 and not _past_comp_dl():
@@ -2106,7 +2116,8 @@ def compile_dag(
             max_sa_cfgs = 4
             pool_eval_k = 14
         if comp_dl is not None:
-            sa_safety_limit = min(sa_safety_limit, max(0.03, (comp_dl - t_sa) * 0.35))
+            _comp_rem_sa = max(0.0, (comp_dl - 0.35) - t_sa)
+            sa_safety_limit = min(sa_safety_limit, max(0.03, _comp_rem_sa * 0.45))
         alt_m = height if best_metric is ershov else ershov
         start_configs: list[tuple[list[int], dict[int, int], float, int]] = [
             (
@@ -2198,7 +2209,8 @@ def compile_dag(
             hill_trials = max(n_trials, 192 if sp_now >= 6 else (144 if sp_now >= 3 else 96)) if optimal_len <= 640 else n_trials
             hill_tlim = 3.5 if sp_now >= 6 else 3.0
         if comp_dl is not None:
-            hill_tlim = min(hill_tlim, max(0.03, comp_dl - t_start))
+            _sr_tail = min(0.45, max(0.15, (comp_dl - t_start) * 0.18))
+            hill_tlim = min(hill_tlim, max(0.03, (comp_dl - _sr_tail) - t_start))
         alt_metric_h = height if best_metric is ershov else ershov
         for trial in range(hill_trials):
             now_h = time.monotonic()
@@ -4458,6 +4470,21 @@ static void _populate_univ_bigdict(BigDict *d, int n_threads) {
                 cnt_mid++; out_u++;
             }
             if (cnt_lo >= 400000U && cnt_mid >= 800000U) break;
+        }
+        if (out_u > 1U) {
+            SortPair *sp_u = (SortPair *)malloc((size_t)out_u * sizeof(SortPair));
+            if (sp_u) {
+                for (uint32_t i = 0U; i < out_u; i++) {
+                    sp_u[i].v = d->scan_vals[i];
+                    sp_u[i].c = d->scan_costs[i];
+                }
+                radix_sort_sp(sp_u, out_u);
+                for (uint32_t i = 0U; i < out_u; i++) {
+                    d->scan_vals[i] = sp_u[i].v;
+                    d->scan_costs[i] = sp_u[i].c;
+                }
+                free(sp_u);
+            }
         }
         d->n_scan = out_u;
     }
@@ -11200,30 +11227,32 @@ def compute_adaptive_time_multiplier(
     target_wall_s: float = 30600.0,
     done_weight: Optional[float] = None,
     total_weight: Optional[float] = None,
+    init_elapsed_s: float = 0.0,
 ) -> float:
     """
-    Compute regime-weighted pacing multiplier `[0.50 .. 2.25]` so large full-dataset runs
+    Compute regime-weighted pacing multiplier `[0.50 .. 1.75]` so large full-dataset runs
     stay safely within Kaggle's 540m limit without falsely throttling heavy front-of-queue
-    `independent` puzzles before faster regimes run. Small runs (`< 40`) return `1.0`.
+    `independent` puzzles due to one-time startup/initialization latency. Small runs (`< 40`) return `1.0`.
     """
     if total_puzzles < 40 or done < 4 or elapsed_s <= 5.0 or target_wall_s <= 0.0:
         return 1.0
-    rem_budget = max(1.0, float(target_wall_s) - elapsed_s)
+    solve_el = max(0.5, float(elapsed_s) - max(0.0, float(init_elapsed_s)))
+    rem_budget = max(1.0, float(target_wall_s) - float(elapsed_s))
     if (
         done_weight is not None
         and total_weight is not None
         and done_weight > 0.0
         and total_weight > done_weight
     ):
-        avg_rate = elapsed_s / float(done_weight)
+        avg_rate = solve_el / float(done_weight)
         allow_rate = rem_budget / float(total_weight - done_weight)
         ratio = allow_rate / max(0.05, avg_rate)
     else:
-        avg_per = elapsed_s / float(done)
+        avg_per = solve_el / float(done)
         rem = max(1, total_puzzles - done)
         allow_per = rem_budget / float(rem)
         ratio = allow_per / max(0.25, avg_per)
-    lo_floor = 0.85 if elapsed_s < float(target_wall_s) * 0.25 else 0.50
+    lo_floor = 0.85 if solve_el < float(target_wall_s) * 0.25 else 0.50
     return max(lo_floor, min(1.75, ratio))
 
 
@@ -11394,6 +11423,7 @@ def analyze_resource_utilization(
     win_counts: Optional[dict[str, int]] = None,
     saddle_stats: Optional[dict[str, int]] = None,
     kaggle_limit_min: float = 540.0,
+    init_elapsed_s: float = 0.0,
 ) -> dict:
     """
     Compute live & end-of-run hardware efficiency metrics across Host RAM, CPUs, Dual-T4 VRAM,
@@ -11421,7 +11451,8 @@ def analyze_resource_utilization(
     t_alg = float(st.get("dag_synth", 0.0) or 0.0)
     t_rec = float(st.get("recombiner", 0.0) or 0.0) + float(st.get("postprocess", 0.0) or 0.0)
 
-    eta_min = ((elapsed_s / done) * (total_puzzles - done) / 60.0) if (0 < done < total_puzzles) else 0.0
+    solve_el = max(0.0, float(elapsed_s) - max(0.0, float(init_elapsed_s)))
+    eta_min = ((solve_el / done) * (total_puzzles - done) / 60.0) if (0 < done < total_puzzles and solve_el > 0.0) else 0.0
     proj_tot_min = (elapsed_s / 60.0) + eta_min
     margin_min = kaggle_limit_min - proj_tot_min
 
@@ -17745,14 +17776,30 @@ def _bucketed_sort_dict(
 
 
 def _build_y_bank(cp, pool_gpu, cost_gpu, s0_gpu, s1_gpu, eff_max_y: int, y_shard_offset: int, sh_u, tag_mask: int):
-    """Build stratified GPU multiplier bank `y_arr` (all `L0>1`, `L1>1`, plus strided `pool_gpu`)."""
+    """Build <=31b-stratified GPU multiplier bank `y_arr` (all `L0>1`, `L1>1`, plus dense <=31b + strided >31b `pool_gpu`)."""
     n_pool = int(len(pool_gpu))
     s0_gt1 = s0_gpu[s0_gpu > 1]
     s1_gt1 = s1_gpu[s1_gpu > 1] if len(s1_gpu) > 0 else s1_gpu
     rem_y = max(1, eff_max_y - int(len(s0_gt1)) - int(len(s1_gt1)))
-    stride_y = max(1, n_pool // rem_y)
-    y_start = (stride_y // 2) if ((y_shard_offset & 1) and stride_y > 1) else 0
-    y_idx = cp.arange(y_start, n_pool, stride_y, dtype=cp.int64)
+    try:
+        split_32 = int(cp.searchsorted(pool_gpu, cp.uint64(1 << 32)).item())
+    except Exception:
+        split_32 = 0
+    if 0 < split_32 < n_pool:
+        lo_budget = max(1, int(rem_y * 0.65))
+        lo_stride = max(1, split_32 // lo_budget)
+        lo_start = (lo_stride // 2) if ((y_shard_offset & 1) and lo_stride > 1) else 0
+        lo_idx = cp.arange(lo_start, split_32, lo_stride, dtype=cp.int64)[:lo_budget]
+        hi_budget = max(1, rem_y - int(len(lo_idx)))
+        hi_span = n_pool - split_32
+        hi_stride = max(1, hi_span // hi_budget)
+        hi_start = split_32 + ((hi_stride // 2) if ((y_shard_offset & 1) and hi_stride > 1) else 0)
+        hi_idx = cp.arange(hi_start, n_pool, hi_stride, dtype=cp.int64)[:hi_budget]
+        y_idx = cp.concatenate([lo_idx, hi_idx])
+    else:
+        stride_y = max(1, n_pool // rem_y)
+        y_start = (stride_y // 2) if ((y_shard_offset & 1) and stride_y > 1) else 0
+        y_idx = cp.arange(y_start, n_pool, stride_y, dtype=cp.int64)
     y_init = cp.concatenate([s0_gt1, s1_gt1, pool_gpu[y_idx]])
     yc_init = cp.concatenate([
         cp.zeros(int(len(s0_gt1)), dtype=cp.uint8),
@@ -17798,6 +17845,7 @@ def _gpu_probe_queries(
     alt_base_vals: Optional[list[int]] = None,
     residual_hops: int = 3,
     require_nvrtc: bool = False,
+    base_costs: Optional[dict[int, int]] = None,
 ) -> dict[int, tuple[int, list[tuple[str, int, int, int]]]]:
     """
     Batched CuPy CUDA MITM solver for arbitrary `(target, cost_cap, [(qv, bc, bop, bn), ...])`.
@@ -17820,6 +17868,7 @@ def _gpu_probe_queries(
             out_topk=out_topk, out_tpair_edges=out_tpair_edges, out_hubs=out_hubs,
             tpair_targets=tpair_targets, enable_stage2=enable_stage2,
             alt_base_vals=alt_base_vals, residual_hops=residual_hops, require_nvrtc=require_nvrtc,
+            base_costs=base_costs,
         )
     if not has_gpu_mitm() or not target_queries or not base_vals:
         return {}
@@ -17867,6 +17916,7 @@ def _gpu_probe_queries(
                         out_hubs=sub_hubs[d_i],
                         tpair_targets=tpair_targets, enable_stage2=enable_stage2,
                         alt_base_vals=None, residual_hops=eff_hops, require_nvrtc=require_nvrtc,
+                        base_costs=base_costs,
                     )
                     for d_i in range(n_g)
                 ]
@@ -17902,10 +17952,24 @@ def _gpu_probe_queries(
                         out_topk[tv_k] = dedup
                 return merged
 
-        s0 = sorted({v for v in base_vals if 0 < v <= vl})[:max_base]
-        s0_set = set(s0)
-        if not s0:
+        s0_raw = sorted({v for v in base_vals if 0 < v <= vl})[:max_base]
+        s0_set = set(s0_raw)
+        if not s0_raw:
             return {}
+        if base_costs:
+            s0_pairs = sorted(
+                ((max(0, min(15, int(base_costs.get(v, 0)))), v) for v in s0_raw),
+                key=lambda pc: (pc[0], pc[1]),
+            )
+            s0 = [v for _, v in s0_pairs]
+            s0_costs = [c for c, _ in s0_pairs]
+            n_bfs_roots = sum(1 for c in s0_costs if c <= 4)
+            if n_bfs_roots < min(len(s0), 48):
+                n_bfs_roots = min(len(s0), 48)
+        else:
+            s0 = s0_raw
+            s0_costs = [0] * len(s0)
+            n_bfs_roots = len(s0)
 
         dev_pref = _select_gpu_device(n_devs) if dev_override is None else (int(dev_override) % n_devs)
 
@@ -17999,11 +18063,16 @@ def _gpu_probe_queries(
                         dict_vals = cp.zeros(dict_alloc, dtype=cp.uint64)
                         dict_meta = cp.zeros(dict_alloc, dtype=cp.uint64)
                         dict_vals[:n_0] = s0_gpu
-                        seed_sentinel = np.uint64((0xFFFFFFF << 36) | (0xFFFFFFF << 8) | (3 << 6) | 0)
-                        dict_meta[:n_0] = cp.asarray(np.full(n_0, seed_sentinel, dtype=np.uint64))
+                        seed_sentinels = np.array(
+                            [(0xFFFFFFF << 36) | (0xFFFFFFF << 8) | (3 << 6) | (c0 & 0x3F) for c0 in s0_costs],
+                            dtype=np.uint64,
+                        )
+                        dict_meta[:n_0] = cp.asarray(seed_sentinels)
                         d_count = cp.asarray(np.array([n_0], dtype=np.uint32))
                         blk = 256
-                        k_ins(((n_0 + blk - 1) // blk,), (blk,), (s0_gpu, cp.zeros(n_0, dtype=np.uint8), np.uint32(n_0), ht_gpu, ht_mask, np.uint32(shift)))
+                        s0_costs_g = cp.asarray(np.array(s0_costs, dtype=np.uint8))
+                        k_ins(((n_0 + blk - 1) // blk,), (blk,), (s0_gpu, s0_costs_g, np.uint32(n_0), ht_gpu, ht_mask, np.uint32(shift)))
+                        del s0_costs_g
 
                         def _expand_bfs(a_s: int, a_e: int, b_s: int, b_e: int, same_s: int, max_c: int, cap_n: int, md: int = 1) -> int:
                             cur_c = int(d_count.item())
@@ -18057,30 +18126,30 @@ def _gpu_probe_queries(
                                 ak += chunk_a
                             return cur_c
 
-                        l1_e = _expand_bfs(0, n_0, 0, n_0, 1, min(1, max_cost_pool), max_n_native)
+                        l1_e = _expand_bfs(0, n_bfs_roots, 0, n_bfs_roots, 1, min(1, max_cost_pool), max_n_native)
                         if l1_e <= n_0:
                             return {}
                         s1_gpu = cp.ascontiguousarray(dict_vals[n_0:l1_e])
-                        l2_e = _expand_bfs(n_0, l1_e, 0, n_0, 0, min(2, max_cost_pool), max_n_native)
+                        l2_e = _expand_bfs(n_0, l1_e, 0, n_bfs_roots, 0, min(2, max_cost_pool), max_n_native)
                         l3_e = l2_e
                         if max_cost_pool >= 3 and l3_e < max_n_native:
                             _expand_bfs(n_0, l1_e, n_0, l1_e, 1, 3, int(max_n_native * 0.45))
-                            l3_e = _expand_bfs(l1_e, l2_e, 0, n_0, 0, 3, int(max_n_native * 0.65))
+                            l3_e = _expand_bfs(l1_e, l2_e, 0, n_bfs_roots, 0, 3, int(max_n_native * 0.65))
                         l4_e = l3_e
                         if max_cost_pool >= 4 and l4_e < max_n_native:
                             _expand_bfs(l1_e, l2_e, n_0, l1_e, 0, 4, int(max_n_native * 0.85))
-                            l4_e = _expand_bfs(l2_e, l3_e, 0, n_0, 0, 4, max_n_native)
+                            l4_e = _expand_bfs(l2_e, l3_e, 0, n_bfs_roots, 0, 4, max_n_native)
                         l5_e = l4_e
                         if max_cost_pool >= 5 and l4_e < max_n_native:
                             l5_e = _expand_bfs(l2_e, l3_e, n_0, l1_e, 0, 5, int(max_n_native * 0.90))
                             if l5_e < max_n_native:
-                                l5_e = _expand_bfs(l3_e, l4_e, 0, n_0, 0, 5, max_n_native)
+                                l5_e = _expand_bfs(l3_e, l4_e, 0, n_bfs_roots, 0, 5, max_n_native)
                         if max_cost_pool >= 6 and l5_e < max_n_native:
                             l6_e = _expand_bfs(l2_e, l3_e, n_0, l2_e, 0, 6, int(max_n_native * 0.88))
                             if l6_e < max_n_native:
                                 l6_e = _expand_bfs(l3_e, l4_e, n_0, l1_e, 0, 6, max_n_native)
                             if l6_e < max_n_native:
-                                _expand_bfs(l4_e, l5_e, 0, n_0, 0, 6, max_n_native)
+                                _expand_bfs(l4_e, l5_e, 0, n_bfs_roots, 0, 6, max_n_native)
 
                         n_dict = min(int(d_count.item()), dict_alloc)
                         d_count = None
@@ -21725,6 +21794,34 @@ def gpu_native_solve_puzzle(
             basis_1 = sorted({v for v in alt_cands if 0 < v <= vl})[:cap_base]
             if len(basis_1) < 2:
                 basis_1 = list(basis_0)
+            basis_cost_map: dict[int, int] = {sv: 0 for sv in seeds_set}
+            for _rv_s0 in s0_defs:
+                basis_cost_map.setdefault(_rv_s0, max(1, min(6, _rv_s0.bit_length() // 8 + 1)))
+            if committed_defs:
+                _cdepth_memo: dict[int, int] = {sv: 0 for sv in seeds_set}
+                for _bv in set(basis_0) | set(basis_1):
+                    if _bv in _cdepth_memo or _bv not in committed_defs:
+                        continue
+                    _st_cd = [(_bv, 0)]
+                    while _st_cd:
+                        _nv, _ph = _st_cd.pop()
+                        if _nv in _cdepth_memo or _nv not in committed_defs:
+                            continue
+                        if _ph == 0:
+                            _st_cd.append((_nv, 1))
+                            _, _ca, _cb = committed_defs[_nv]
+                            _st_cd.append((_ca, 0))
+                            _st_cd.append((_cb, 0))
+                        else:
+                            _, _ca, _cb = committed_defs[_nv]
+                            _da = _cdepth_memo.get(_ca, 8)
+                            _db = _cdepth_memo.get(_cb, 8)
+                            _cdepth_memo[_nv] = min(12, 1 + _da + (0 if _cb == _ca else _db))
+                    if _bv in _cdepth_memo:
+                        basis_cost_map[_bv] = min(12, _cdepth_memo[_bv])
+            for _bv in set(basis_0) | set(basis_1):
+                if _bv not in basis_cost_map:
+                    basis_cost_map[_bv] = max(2, min(10, _bv.bit_length() // 6))
             small_d = [b for b in sorted(set(basis_0) | set(basis_1)) if 2 <= b <= 128][:32]
 
             vl_bits = vl.bit_length()
@@ -21990,6 +22087,7 @@ def gpu_native_solve_puzzle(
                     multi_gpu=use_multi_wave, alt_base_vals=basis_1, residual_hops=eff_hops,
                     out_topk=topk_w, out_tpair_edges=tpair_w, out_hubs=hubs_w,
                     tpair_targets=targets, enable_stage2=True, require_nvrtc=require_nvrtc,
+                    base_costs=basis_cost_map,
                 )
             finally:
                 if sync_ex is not None:
@@ -22400,12 +22498,14 @@ def gpu_native_solve_puzzle(
                     except Exception as exc_rec:
                         diag_warn("gpu_native_recombine", f"{puzzle.id} recombine failed", exc_rec)
 
-                # Refine current wave's shortest verified candidates discretely (skip duplicate SetWalk if overlap already refined it)
+                # Refine current wave's shortest verified candidates discretely (skip duplicate SetWalk if overlap or unchanged Wave-0 seed)
                 variant_progs.sort(key=len)
                 top_c = remove_dead_ops(puzzle, variant_progs[0])
                 top_sig = tuple((ins.op, ins.src1, ins.src2, ins.dst) for ins in top_c)
+                best_sig = tuple((ins.op, ins.src1, ins.src2, ins.dst) for ins in best_prog) if best_prog is not None else None
+                unchanged_w0_seed = (wave == 0 and max_waves_lim >= 2 and best_sig is not None and top_sig == best_sig)
                 rem_w_sw = w_cpu_end - time.perf_counter()
-                if top_sig not in ov_sw_sigs and (rem_w_sw >= 0.25 or wave >= 1 or max_waves_lim == 1):
+                if (not unchanged_w0_seed) and top_sig not in ov_sw_sigs and (rem_w_sw >= 0.25 or wave >= 1 or max_waves_lim == 1):
                     try:
                         sw_bud_w = max(0.25, min(max(0.25, float(sa_time) * 0.6), rem_w_sw if rem_w_sw >= 0.25 else 0.4))
                         sw_p = remove_dead_ops(
@@ -22424,7 +22524,7 @@ def gpu_native_solve_puzzle(
                             top_c = min([top_c, sw_p], key=len)
                     except Exception as exc_gsw:
                         diag_warn("gpu_native_setwalk", f"{puzzle.id} wave={wave} setwalk failed", exc_gsw)
-                if sa_time > 0.0 and (wave >= 1 or max_waves_lim == 1 or time.perf_counter() < w_cpu_end):
+                if sa_time > 0.0 and (not unchanged_w0_seed) and (wave >= 1 or max_waves_lim == 1 or time.perf_counter() < w_cpu_end):
                     try:
                         sa_p = remove_dead_ops(
                             puzzle,
@@ -22631,6 +22731,7 @@ def _gpu_rpc_probe_queries(
     alt_base_vals: Optional[list[int]] = None,
     residual_hops: int = 3,
     require_nvrtc: bool = False,
+    base_costs: Optional[dict[int, int]] = None,
 ) -> dict[int, tuple[int, list[tuple[str, int, int, int]]]]:
     if _GPU_RPC_CLIENT is None:
         return {}
@@ -22654,6 +22755,7 @@ def _gpu_rpc_probe_queries(
             "enable_stage2": bool(enable_stage2),
             "residual_hops": int(residual_hops),
             "require_nvrtc": bool(require_nvrtc),
+            "base_costs": base_costs,
         }
 
     shards = (
@@ -22777,6 +22879,7 @@ def _gpu_server_loop(
                         out_topk=s_topk, out_tpair_edges=s_tp, out_hubs=s_hubs,
                         tpair_targets=pl["tpair_targets"], enable_stage2=pl["enable_stage2"],
                         residual_hops=pl["residual_hops"], require_nvrtc=pl["require_nvrtc"],
+                        base_costs=pl.get("base_costs"),
                     )
                     out_val = (res_d, s_topk, s_tp, s_hubs)
             except Exception as exc_rpc:
@@ -27377,8 +27480,11 @@ def _solve_u_mode(
 
     t_mode0 = time.monotonic()
     mode_span = max(0.5, t_deadline - t_mode0) if t_deadline is not None else 999.0
-    t_synth_dl = (t_mode0 + mode_span * (0.40 if compact_u else 0.44)) if t_deadline is not None else None
-    tail_reserve = min(5.5, mode_span * 0.36) if t_deadline is not None else 0.0
+    t_synth_dl = (t_mode0 + mode_span * (0.36 if compact_u else 0.38)) if t_deadline is not None else None
+    tail_reserve = (
+        min(6.2, max(2.2, mode_span * 0.38)) if (t_deadline is not None and mode_span >= 8.0)
+        else (min(3.2, mode_span * 0.32) if t_deadline is not None else 0.0)
+    )
 
     def _dl_rem(default_s: float = 999.0, min_s: float = 0.0) -> float:
         if t_deadline is None:
@@ -28176,6 +28282,8 @@ def _solve_u_mode(
         # Stage C1: Exact 2..10-target hub-neighborhood MILP re-optimization
         n_defs_now = len(cur_defs)
         c1_raw = (3.5 if compact_u else 5.5) if n_defs_now >= 250 else ((2.5 if compact_u else 4.0) if n_defs_now >= 150 else (1.5 if n_defs_now >= 60 else 1.0))
+        if t_deadline is not None:
+            c1_raw = min(c1_raw, 2.4 if compact_u else 3.0)
         c1_budget = _dl_stage(c1_raw, reserve_s=tail_reserve)
         c1_clusters = (6 if compact_u else 12) if n_defs_now >= 250 else ((6 if compact_u else 10) if n_defs_now >= 150 else (4 if compact_u else 6))
         if len(targets) >= 3 and n_defs_now >= 24 and c1_budget >= 0.30:
@@ -28216,10 +28324,10 @@ def _solve_u_mode(
         c2_base_time = float(de.profile.get("milp_time", 2.0))
         c2_edges = max(c2_base_edges, 5000 if len(cur_defs) >= 200 else (4000 if len(cur_defs) >= 120 else 2400))
         c2_time = max(c2_base_time, 4.5 if len(cur_defs) >= 200 else (3.0 if len(cur_defs) >= 120 else 1.5))
-        if compact_u or (t_deadline is not None and mode_span <= 16.0):
-            c2_time = min(c2_time, 1.5)
+        if compact_u or (t_deadline is not None and mode_span <= 24.0):
+            c2_time = min(c2_time, 1.8)
         pre_c2_defs = None
-        _post_c2_reserve = min(4.8, tail_reserve * 0.68) if t_deadline is not None else 0.0
+        _post_c2_reserve = min(5.4, tail_reserve * 0.72) if t_deadline is not None else 0.0
         c2_run_bud = _dl_stage(c2_time, reserve_s=_post_c2_reserve)
         if c2_run_bud >= 0.40 and not _past_dl(2.2):
             milp_defs = _hypergraph_colgen(
@@ -28236,11 +28344,18 @@ def _solve_u_mode(
                 pre_c2_defs = cur_defs
                 cur_defs = milp_defs
 
-        eff_n_trials = min(16, n_trials) if _past_dl(0.8) else n_trials
-        _e_tail_res = min(2.0, tail_reserve * 0.34) if (t_deadline is not None and so_budget > 0.0 and len(cur_defs) >= 80) else (0.5 if t_deadline is not None else 0.0)
-        _comp_bud0 = _dl_stage(3.4 if eff_n_trials > 24 else 0.45, reserve_s=_e_tail_res) if t_deadline is not None else None
-        if _comp_bud0 is not None and _comp_bud0 < 0.45:
-            _comp_bud0 = _dl_rem(2.0 if eff_n_trials > 24 else 0.40, 0.30)
+        _e_tail_res = min(1.6, tail_reserve * 0.26) if (t_deadline is not None and so_budget > 0.0 and len(cur_defs) >= 80) else (0.5 if t_deadline is not None else 0.0)
+        if t_deadline is not None:
+            _comp_target_b = 4.5 if len(cur_defs) >= 200 else 3.6
+            _comp_min_b = 2.6 if (len(cur_defs) >= 200 and mode_span >= 12.0) else 1.6
+            _comp_bud0 = _dl_stage(_comp_target_b, reserve_s=_e_tail_res)
+            if len(cur_defs) >= 80 and mode_span >= 8.0 and _comp_bud0 < _comp_min_b:
+                _comp_bud0 = max(_comp_min_b, _dl_rem(_comp_target_b, _comp_min_b))
+            elif _comp_bud0 < 0.45:
+                _comp_bud0 = _dl_rem(1.8, 0.35)
+        else:
+            _comp_bud0 = None
+        eff_n_trials = n_trials if (_comp_bud0 is None or _comp_bud0 >= 1.2) else min(24, n_trials)
         best_prog = remove_dead_ops(puzzle, compile_dag(puzzle, cur_defs, n_trials=eff_n_trials, max_time_s=_comp_bud0))
         if len(best_prog) > len(cur_defs) and _dl_stage(0.5, reserve_s=_e_tail_res) >= 0.35:
             tested_dags = [cur_defs]
@@ -28591,12 +28706,22 @@ def dag_synthesizer_solve(
     if not targets:
         return []
 
-    t_solve_dl = (time.monotonic() + float(max_time_s)) if max_time_s is not None else None
-    t_dl_mode0 = (time.monotonic() + max(1.8, float(max_time_s) * 0.54)) if (max_time_s is not None and float(max_time_s) > 3.5) else t_solve_dl
+    t_enter = time.monotonic()
 
     with DictEngine(puzzle, force_python=force_python, ram_gb=ram_gb) as de:
         has_univ = de.univ_ctx is not None
         de.set_allow_univ(False)
+        de_dt = time.monotonic() - t_enter
+        if max_time_s is not None:
+            # Exclude up to 5s of high-RAM D_local+P2 allocation overhead on real multi-second solves
+            # while keeping short deadline tests (< 6s) strictly bounded end-to-end.
+            pad_s = min(5.0, de_dt * 0.85) if float(max_time_s) >= 6.0 else 0.0
+            t_solve_dl = t_enter + float(max_time_s) + pad_s
+            rem_synth = max(1.0, t_solve_dl - time.monotonic())
+            t_dl_mode0 = (time.monotonic() + max(1.8, rem_synth * 0.62)) if rem_synth > 3.5 else t_solve_dl
+        else:
+            t_solve_dl = None
+            t_dl_mode0 = None
         latent_roots = _discover_latent_roots(targets, de.vl)
         bidir_hubs = de.discover_bidir_hubs(targets, K=6)
         shared_muls = de.discover_shared_muls(targets, K=8)
@@ -28626,7 +28751,7 @@ def dag_synthesizer_solve(
         u_prog = None
         u_true_variants: list[dict[int, tuple[str, int, int]]] = []
         u_true_progs: list[list[Instruction]] = []
-        if has_univ and (t_solve_dl is None or time.monotonic() + 1.2 < t_solve_dl) and (
+        if has_univ and (t_solve_dl is None or time.monotonic() + (4.2 if (max_time_s is not None and float(max_time_s) >= 8.0) else 1.2) < t_solve_dl) and (
             best_prog is None
             or (len(best_prog) / max(1, len(targets))) >= 3.75
             or puzzle_aff >= 0.15
@@ -29805,10 +29930,12 @@ def _solve_puzzle_with_telemetry(
                 out_edges=lat_edges_s1, out_by_target=lat_bt_s1,
             )
             lat_by_target_s1 = lat_bt_s1
-            up_w = min(40_000_000, policy.gpu_wave0_cap) if require_gpu else min(int(prof_w.get("gpu_mitm2_pool", 40_000_000)), policy.gpu_wave0_cap)
-            up_edges = gpu_discover_puzzle_edges(
-                puzzle, [], max_s2=up_w, extra_basis=audit.latent_hubs or None,
-            )
+            up_edges: list[tuple[str, int, int, int]] = []
+            if not policy.run_dag_synth:
+                up_w = min(40_000_000, policy.gpu_wave0_cap) if require_gpu else min(int(prof_w.get("gpu_mitm2_pool", 40_000_000)), policy.gpu_wave0_cap)
+                up_edges = gpu_discover_puzzle_edges(
+                    puzzle, [], max_s2=up_w, extra_basis=audit.latent_hubs or None,
+                )
             comb_s1 = sorted(lat_edges_s1) + list(up_edges or ())
             if comb_s1:
                 gpu_seed_edges = list(dict.fromkeys(gpu_seed_edges + comb_s1))
@@ -29829,7 +29956,7 @@ def _solve_puzzle_with_telemetry(
                 sa_threads=_effective_worker_threads(sa_threads),
                 skip_internal_gpu=bool(use_gpu),
                 max_time_s=(
-                    max(1.0, policy.dag_time_budget_s * (b_mult if b_mult != 1.0 else 1.0))
+                    max(2.0, policy.dag_time_budget_s * (1.85 if len(puzzle.targets) >= 16 else 1.50) * b_mult)
                     if require_gpu else None
                 ),
             )
@@ -29964,7 +30091,7 @@ def _solve_puzzle_with_telemetry(
             set_gpu_multi_active(_effective_gpu_multi())
             seed_c = min((p for _, p in candidates), key=len) if candidates else None
             eff_threads = max(2 if require_gpu else 1, _effective_worker_threads(sa_threads))
-            eff_gpu_bud = max(2.5, policy.gpu_time_budget_s * b_mult)
+            eff_gpu_bud = max(2.5, policy.gpu_time_budget_s * 0.72 * b_mult)
             gn_prog = gpu_native_solve_puzzle(
                 puzzle,
                 seed_prog=seed_c,
@@ -30047,7 +30174,7 @@ def _solve_puzzle_with_telemetry(
         if sig_t not in seen_tied_sigs:
             seen_tied_sigs.add(sig_t)
             uniq_tied.append((name_t, prog_t))
-            if len(uniq_tied) >= 3:
+            if len(uniq_tied) >= 2:
                 break
 
     # --- Full-DAG C++17 SetWalk / OpenMP Parallel TriWalk Compression ---
@@ -30522,6 +30649,7 @@ def run(
     arch_wins = 0
     _last_log_t = total_start
     _time_mult_holder: list[object] = [None]
+    _solve_start_holder: list[float] = [total_start]
 
     def _record_result(pid: str, prog: list[Instruction], info_d: dict) -> None:
         nonlocal running_total, total_warns, arch_wins, _univ_bg_logged, _last_log_t, done_work_weight
@@ -30534,6 +30662,7 @@ def run(
             win_counts[info_d.get("winner", "unknown")] += 1
         results[pid] = prog
         done_work_weight += float(puzzle_weights.get(pid, 10.0))
+        _init_el = max(0.0, _solve_start_holder[0] - total_start)
         tm_v = _time_mult_holder[0]
         if tm_v is not None and len(puzzles) >= 40:
             try:
@@ -30543,6 +30672,7 @@ def run(
                     time.monotonic() - total_start,
                     done_weight=done_work_weight,
                     total_weight=total_work_weight,
+                    init_elapsed_s=_init_el,
                 )
             except Exception:
                 pass
@@ -30629,6 +30759,7 @@ def run(
                         stage_times=get_diag_report().get("stage_times"),
                         win_counts=dict(win_counts),
                         saddle_stats=dict(saddle_tot),
+                        init_elapsed_s=max(0.0, _solve_start_holder[0] - total_start),
                     )
                     util_s = f" | {format_resource_utilization_summary(u_rep)}"
                 except Exception:
@@ -30671,27 +30802,6 @@ def run(
                                     f"GPU{did} Server ready ({rep_g.get('dt', 0.0):.1f}s): kernels compiled.",
                                     flush=True,
                                 )
-                if _defer_shared_u_build:
-                    _u_threads_pre = min(4, max(2, host_cpus))
-                    try:
-                        if verbose:
-                            print(f"Populating MAP_SHARED Universal U ({_u_threads_pre} threads) before worker pool so Puzzle #1..1000 start with U...", flush=True)
-                        _t_ub = time.monotonic()
-                        _info_u = populate_shared_univ_arena(n_threads=_u_threads_pre)
-                        _u_dt = time.monotonic() - _t_ub
-                        _univ_bg_res["done"] = (_info_u, _u_dt)
-                        _univ_bg_logged = True
-                        if verbose and isinstance(_info_u, dict) and _info_u.get("c99"):
-                            _tm_u = get_ram_telemetry()
-                            print(
-                                f"MAP_SHARED Universal U ready in {_u_dt:.1f}s: {int(_info_u.get('univ_size', 0)):,} nodes "
-                                f"({float(_info_u.get('univ_gb', 0.0)):.2f} GB) | RAM Used {_tm_u['used_gb']:.2f}/{_tm_u['total_gb']:.2f} GB",
-                                flush=True,
-                            )
-                    except Exception as _e_sh:
-                        _univ_bg_res["error"] = repr(_e_sh)
-                        if verbose:
-                            print(f"Warning: MAP_SHARED Universal U populate failed ({_e_sh!r}); continuing.", flush=True)
                 pool_cm = mp_ctx.Pool(
                     processes=cores,
                     initializer=_init_fork_worker,
@@ -30704,6 +30814,23 @@ def run(
                         time_mult_val,
                     ),
                 )
+                if _defer_shared_u_build:
+                    _u_threads_bg = min(2, max(1, host_cpus // 2))
+                    if verbose:
+                        print(f"Populating MAP_SHARED Universal U ({_u_threads_bg} threads) concurrently with {cores} workers + Dual-T4 Servers...", flush=True)
+                    import threading as _sh_threading
+
+                    def _bg_shared_u_populate() -> None:
+                        try:
+                            _t_ub = time.monotonic()
+                            _info_u = populate_shared_univ_arena(n_threads=_u_threads_bg)
+                            _univ_bg_res["done"] = (_info_u, time.monotonic() - _t_ub)
+                        except Exception as _e_sh:
+                            _univ_bg_res["error"] = repr(_e_sh)
+                            if verbose:
+                                print(f"Warning: MAP_SHARED Universal U populate failed ({_e_sh!r}); continuing.", flush=True)
+
+                    _sh_threading.Thread(target=_bg_shared_u_populate, name="map-shared-u-bg", daemon=True).start()
             else:
 # [bundled]                 from src.solvers.fast_engine import release_universal_dict, detect_host_ram_gb
                 release_universal_dict()
@@ -30725,6 +30852,7 @@ def run(
                     )
                 else:
                     pool_cm = mp_ctx.Pool(processes=cores)
+            _solve_start_holder[0] = time.monotonic()
             with pool_cm as pool:
                 for pid, prog_lists, _, info_d in pool.imap_unordered(_worker, worker_args, chunksize=1):
                     _record_result(pid, [Instruction(*row) for row in prog_lists], info_d)
@@ -30747,6 +30875,7 @@ def run(
             if os.name != "nt" and require_gpu:
                 set_gpu_allow_cupy_init(True)
     else:
+        _solve_start_holder[0] = time.monotonic()
         for puzzle in work_puzzles:
             pid, prog_lists, _, info_d = _worker((puzzle, sa_time, n_starts, ram_gb, verbose, archived.get(puzzle.id), sa_threads_w, require_gpu))
             _record_result(pid, [Instruction(*row) for row in prog_lists], info_d)
@@ -30816,6 +30945,7 @@ def run(
                 stage_times=get_diag_report().get("stage_times"),
                 win_counts=dict(win_counts),
                 saddle_stats=dict(saddle_tot),
+                init_elapsed_s=max(0.0, _solve_start_holder[0] - total_start),
             )
             print("Utilization audit : " + format_resource_utilization_summary(util_rep))
         except Exception:

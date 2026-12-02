@@ -863,6 +863,21 @@ static void _populate_univ_bigdict(BigDict *d, int n_threads) {
             }
             if (cnt_lo >= 400000U && cnt_mid >= 800000U) break;
         }
+        if (out_u > 1U) {
+            SortPair *sp_u = (SortPair *)malloc((size_t)out_u * sizeof(SortPair));
+            if (sp_u) {
+                for (uint32_t i = 0U; i < out_u; i++) {
+                    sp_u[i].v = d->scan_vals[i];
+                    sp_u[i].c = d->scan_costs[i];
+                }
+                radix_sort_sp(sp_u, out_u);
+                for (uint32_t i = 0U; i < out_u; i++) {
+                    d->scan_vals[i] = sp_u[i].v;
+                    d->scan_costs[i] = sp_u[i].c;
+                }
+                free(sp_u);
+            }
+        }
         d->n_scan = out_u;
     }
     bd_finalize_accel(d, 0);

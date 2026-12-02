@@ -1245,6 +1245,16 @@ def compile_dag(
             if best_prog is not None and len(best_prog) == optimal_len:
                 break
 
+    if best_prog is not None and len(best_prog) > optimal_len and best_sched is not None and not _past_comp_dl():
+        for _sr_init, _fd_init in ((True, False), (False, True), (True, True)):
+            if not _fd_init or seeds:
+                try:
+                    _p_early = _allocate_schedule(puzzle, best_sched, defs, soft_remat=_sr_init, free_dead_seeds=_fd_init)
+                    if len(_p_early) < len(best_prog):
+                        best_prog = _p_early
+                except RuntimeError:
+                    pass
+
     # Fast flat-array liveness Simulated Annealing pre-search + exact-allocator hill-climbing
     sa_pool: list[tuple[list[int], dict[int, int]]] = []
     if best_prog is not None and len(best_prog) > optimal_len and len(targets) > 2 and n_trials > 0 and not _past_comp_dl():
@@ -1354,7 +1364,8 @@ def compile_dag(
             max_sa_cfgs = 4
             pool_eval_k = 14
         if comp_dl is not None:
-            sa_safety_limit = min(sa_safety_limit, max(0.03, (comp_dl - t_sa) * 0.35))
+            _comp_rem_sa = max(0.0, (comp_dl - 0.35) - t_sa)
+            sa_safety_limit = min(sa_safety_limit, max(0.03, _comp_rem_sa * 0.45))
         alt_m = height if best_metric is ershov else ershov
         start_configs: list[tuple[list[int], dict[int, int], float, int]] = [
             (
@@ -1446,7 +1457,8 @@ def compile_dag(
             hill_trials = max(n_trials, 192 if sp_now >= 6 else (144 if sp_now >= 3 else 96)) if optimal_len <= 640 else n_trials
             hill_tlim = 3.5 if sp_now >= 6 else 3.0
         if comp_dl is not None:
-            hill_tlim = min(hill_tlim, max(0.03, comp_dl - t_start))
+            _sr_tail = min(0.45, max(0.15, (comp_dl - t_start) * 0.18))
+            hill_tlim = min(hill_tlim, max(0.03, (comp_dl - _sr_tail) - t_start))
         alt_metric_h = height if best_metric is ershov else ershov
         for trial in range(hill_trials):
             now_h = time.monotonic()

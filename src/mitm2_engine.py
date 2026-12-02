@@ -2446,14 +2446,30 @@ def _bucketed_sort_dict(
 
 
 def _build_y_bank(cp, pool_gpu, cost_gpu, s0_gpu, s1_gpu, eff_max_y: int, y_shard_offset: int, sh_u, tag_mask: int):
-    """Build stratified GPU multiplier bank `y_arr` (all `L0>1`, `L1>1`, plus strided `pool_gpu`)."""
+    """Build <=31b-stratified GPU multiplier bank `y_arr` (all `L0>1`, `L1>1`, plus dense <=31b + strided >31b `pool_gpu`)."""
     n_pool = int(len(pool_gpu))
     s0_gt1 = s0_gpu[s0_gpu > 1]
     s1_gt1 = s1_gpu[s1_gpu > 1] if len(s1_gpu) > 0 else s1_gpu
     rem_y = max(1, eff_max_y - int(len(s0_gt1)) - int(len(s1_gt1)))
-    stride_y = max(1, n_pool // rem_y)
-    y_start = (stride_y // 2) if ((y_shard_offset & 1) and stride_y > 1) else 0
-    y_idx = cp.arange(y_start, n_pool, stride_y, dtype=cp.int64)
+    try:
+        split_32 = int(cp.searchsorted(pool_gpu, cp.uint64(1 << 32)).item())
+    except Exception:
+        split_32 = 0
+    if 0 < split_32 < n_pool:
+        lo_budget = max(1, int(rem_y * 0.65))
+        lo_stride = max(1, split_32 // lo_budget)
+        lo_start = (lo_stride // 2) if ((y_shard_offset & 1) and lo_stride > 1) else 0
+        lo_idx = cp.arange(lo_start, split_32, lo_stride, dtype=cp.int64)[:lo_budget]
+        hi_budget = max(1, rem_y - int(len(lo_idx)))
+        hi_span = n_pool - split_32
+        hi_stride = max(1, hi_span // hi_budget)
+        hi_start = split_32 + ((hi_stride // 2) if ((y_shard_offset & 1) and hi_stride > 1) else 0)
+        hi_idx = cp.arange(hi_start, n_pool, hi_stride, dtype=cp.int64)[:hi_budget]
+        y_idx = cp.concatenate([lo_idx, hi_idx])
+    else:
+        stride_y = max(1, n_pool // rem_y)
+        y_start = (stride_y // 2) if ((y_shard_offset & 1) and stride_y > 1) else 0
+        y_idx = cp.arange(y_start, n_pool, stride_y, dtype=cp.int64)
     y_init = cp.concatenate([s0_gt1, s1_gt1, pool_gpu[y_idx]])
     yc_init = cp.concatenate([
         cp.zeros(int(len(s0_gt1)), dtype=cp.uint8),
@@ -2499,6 +2515,7 @@ def _gpu_probe_queries(
     alt_base_vals: Optional[list[int]] = None,
     residual_hops: int = 3,
     require_nvrtc: bool = False,
+    base_costs: Optional[dict[int, int]] = None,
 ) -> dict[int, tuple[int, list[tuple[str, int, int, int]]]]:
     """
     Batched CuPy CUDA MITM solver for arbitrary `(target, cost_cap, [(qv, bc, bop, bn), ...])`.
@@ -2521,6 +2538,7 @@ def _gpu_probe_queries(
             out_topk=out_topk, out_tpair_edges=out_tpair_edges, out_hubs=out_hubs,
             tpair_targets=tpair_targets, enable_stage2=enable_stage2,
             alt_base_vals=alt_base_vals, residual_hops=residual_hops, require_nvrtc=require_nvrtc,
+            base_costs=base_costs,
         )
     if not has_gpu_mitm() or not target_queries or not base_vals:
         return {}
@@ -2568,6 +2586,7 @@ def _gpu_probe_queries(
                         out_hubs=sub_hubs[d_i],
                         tpair_targets=tpair_targets, enable_stage2=enable_stage2,
                         alt_base_vals=None, residual_hops=eff_hops, require_nvrtc=require_nvrtc,
+                        base_costs=base_costs,
                     )
                     for d_i in range(n_g)
                 ]
@@ -2603,10 +2622,24 @@ def _gpu_probe_queries(
                         out_topk[tv_k] = dedup
                 return merged
 
-        s0 = sorted({v for v in base_vals if 0 < v <= vl})[:max_base]
-        s0_set = set(s0)
-        if not s0:
+        s0_raw = sorted({v for v in base_vals if 0 < v <= vl})[:max_base]
+        s0_set = set(s0_raw)
+        if not s0_raw:
             return {}
+        if base_costs:
+            s0_pairs = sorted(
+                ((max(0, min(15, int(base_costs.get(v, 0)))), v) for v in s0_raw),
+                key=lambda pc: (pc[0], pc[1]),
+            )
+            s0 = [v for _, v in s0_pairs]
+            s0_costs = [c for c, _ in s0_pairs]
+            n_bfs_roots = sum(1 for c in s0_costs if c <= 4)
+            if n_bfs_roots < min(len(s0), 48):
+                n_bfs_roots = min(len(s0), 48)
+        else:
+            s0 = s0_raw
+            s0_costs = [0] * len(s0)
+            n_bfs_roots = len(s0)
 
         dev_pref = _select_gpu_device(n_devs) if dev_override is None else (int(dev_override) % n_devs)
 
@@ -2700,11 +2733,16 @@ def _gpu_probe_queries(
                         dict_vals = cp.zeros(dict_alloc, dtype=cp.uint64)
                         dict_meta = cp.zeros(dict_alloc, dtype=cp.uint64)
                         dict_vals[:n_0] = s0_gpu
-                        seed_sentinel = np.uint64((0xFFFFFFF << 36) | (0xFFFFFFF << 8) | (3 << 6) | 0)
-                        dict_meta[:n_0] = cp.asarray(np.full(n_0, seed_sentinel, dtype=np.uint64))
+                        seed_sentinels = np.array(
+                            [(0xFFFFFFF << 36) | (0xFFFFFFF << 8) | (3 << 6) | (c0 & 0x3F) for c0 in s0_costs],
+                            dtype=np.uint64,
+                        )
+                        dict_meta[:n_0] = cp.asarray(seed_sentinels)
                         d_count = cp.asarray(np.array([n_0], dtype=np.uint32))
                         blk = 256
-                        k_ins(((n_0 + blk - 1) // blk,), (blk,), (s0_gpu, cp.zeros(n_0, dtype=np.uint8), np.uint32(n_0), ht_gpu, ht_mask, np.uint32(shift)))
+                        s0_costs_g = cp.asarray(np.array(s0_costs, dtype=np.uint8))
+                        k_ins(((n_0 + blk - 1) // blk,), (blk,), (s0_gpu, s0_costs_g, np.uint32(n_0), ht_gpu, ht_mask, np.uint32(shift)))
+                        del s0_costs_g
 
                         def _expand_bfs(a_s: int, a_e: int, b_s: int, b_e: int, same_s: int, max_c: int, cap_n: int, md: int = 1) -> int:
                             cur_c = int(d_count.item())
@@ -2758,30 +2796,30 @@ def _gpu_probe_queries(
                                 ak += chunk_a
                             return cur_c
 
-                        l1_e = _expand_bfs(0, n_0, 0, n_0, 1, min(1, max_cost_pool), max_n_native)
+                        l1_e = _expand_bfs(0, n_bfs_roots, 0, n_bfs_roots, 1, min(1, max_cost_pool), max_n_native)
                         if l1_e <= n_0:
                             return {}
                         s1_gpu = cp.ascontiguousarray(dict_vals[n_0:l1_e])
-                        l2_e = _expand_bfs(n_0, l1_e, 0, n_0, 0, min(2, max_cost_pool), max_n_native)
+                        l2_e = _expand_bfs(n_0, l1_e, 0, n_bfs_roots, 0, min(2, max_cost_pool), max_n_native)
                         l3_e = l2_e
                         if max_cost_pool >= 3 and l3_e < max_n_native:
                             _expand_bfs(n_0, l1_e, n_0, l1_e, 1, 3, int(max_n_native * 0.45))
-                            l3_e = _expand_bfs(l1_e, l2_e, 0, n_0, 0, 3, int(max_n_native * 0.65))
+                            l3_e = _expand_bfs(l1_e, l2_e, 0, n_bfs_roots, 0, 3, int(max_n_native * 0.65))
                         l4_e = l3_e
                         if max_cost_pool >= 4 and l4_e < max_n_native:
                             _expand_bfs(l1_e, l2_e, n_0, l1_e, 0, 4, int(max_n_native * 0.85))
-                            l4_e = _expand_bfs(l2_e, l3_e, 0, n_0, 0, 4, max_n_native)
+                            l4_e = _expand_bfs(l2_e, l3_e, 0, n_bfs_roots, 0, 4, max_n_native)
                         l5_e = l4_e
                         if max_cost_pool >= 5 and l4_e < max_n_native:
                             l5_e = _expand_bfs(l2_e, l3_e, n_0, l1_e, 0, 5, int(max_n_native * 0.90))
                             if l5_e < max_n_native:
-                                l5_e = _expand_bfs(l3_e, l4_e, 0, n_0, 0, 5, max_n_native)
+                                l5_e = _expand_bfs(l3_e, l4_e, 0, n_bfs_roots, 0, 5, max_n_native)
                         if max_cost_pool >= 6 and l5_e < max_n_native:
                             l6_e = _expand_bfs(l2_e, l3_e, n_0, l2_e, 0, 6, int(max_n_native * 0.88))
                             if l6_e < max_n_native:
                                 l6_e = _expand_bfs(l3_e, l4_e, n_0, l1_e, 0, 6, max_n_native)
                             if l6_e < max_n_native:
-                                _expand_bfs(l4_e, l5_e, 0, n_0, 0, 6, max_n_native)
+                                _expand_bfs(l4_e, l5_e, 0, n_bfs_roots, 0, 6, max_n_native)
 
                         n_dict = min(int(d_count.item()), dict_alloc)
                         d_count = None
@@ -6426,6 +6464,34 @@ def gpu_native_solve_puzzle(
             basis_1 = sorted({v for v in alt_cands if 0 < v <= vl})[:cap_base]
             if len(basis_1) < 2:
                 basis_1 = list(basis_0)
+            basis_cost_map: dict[int, int] = {sv: 0 for sv in seeds_set}
+            for _rv_s0 in s0_defs:
+                basis_cost_map.setdefault(_rv_s0, max(1, min(6, _rv_s0.bit_length() // 8 + 1)))
+            if committed_defs:
+                _cdepth_memo: dict[int, int] = {sv: 0 for sv in seeds_set}
+                for _bv in set(basis_0) | set(basis_1):
+                    if _bv in _cdepth_memo or _bv not in committed_defs:
+                        continue
+                    _st_cd = [(_bv, 0)]
+                    while _st_cd:
+                        _nv, _ph = _st_cd.pop()
+                        if _nv in _cdepth_memo or _nv not in committed_defs:
+                            continue
+                        if _ph == 0:
+                            _st_cd.append((_nv, 1))
+                            _, _ca, _cb = committed_defs[_nv]
+                            _st_cd.append((_ca, 0))
+                            _st_cd.append((_cb, 0))
+                        else:
+                            _, _ca, _cb = committed_defs[_nv]
+                            _da = _cdepth_memo.get(_ca, 8)
+                            _db = _cdepth_memo.get(_cb, 8)
+                            _cdepth_memo[_nv] = min(12, 1 + _da + (0 if _cb == _ca else _db))
+                    if _bv in _cdepth_memo:
+                        basis_cost_map[_bv] = min(12, _cdepth_memo[_bv])
+            for _bv in set(basis_0) | set(basis_1):
+                if _bv not in basis_cost_map:
+                    basis_cost_map[_bv] = max(2, min(10, _bv.bit_length() // 6))
             small_d = [b for b in sorted(set(basis_0) | set(basis_1)) if 2 <= b <= 128][:32]
 
             vl_bits = vl.bit_length()
@@ -6691,6 +6757,7 @@ def gpu_native_solve_puzzle(
                     multi_gpu=use_multi_wave, alt_base_vals=basis_1, residual_hops=eff_hops,
                     out_topk=topk_w, out_tpair_edges=tpair_w, out_hubs=hubs_w,
                     tpair_targets=targets, enable_stage2=True, require_nvrtc=require_nvrtc,
+                    base_costs=basis_cost_map,
                 )
             finally:
                 if sync_ex is not None:
@@ -7101,12 +7168,14 @@ def gpu_native_solve_puzzle(
                     except Exception as exc_rec:
                         diag_warn("gpu_native_recombine", f"{puzzle.id} recombine failed", exc_rec)
 
-                # Refine current wave's shortest verified candidates discretely (skip duplicate SetWalk if overlap already refined it)
+                # Refine current wave's shortest verified candidates discretely (skip duplicate SetWalk if overlap or unchanged Wave-0 seed)
                 variant_progs.sort(key=len)
                 top_c = remove_dead_ops(puzzle, variant_progs[0])
                 top_sig = tuple((ins.op, ins.src1, ins.src2, ins.dst) for ins in top_c)
+                best_sig = tuple((ins.op, ins.src1, ins.src2, ins.dst) for ins in best_prog) if best_prog is not None else None
+                unchanged_w0_seed = (wave == 0 and max_waves_lim >= 2 and best_sig is not None and top_sig == best_sig)
                 rem_w_sw = w_cpu_end - time.perf_counter()
-                if top_sig not in ov_sw_sigs and (rem_w_sw >= 0.25 or wave >= 1 or max_waves_lim == 1):
+                if (not unchanged_w0_seed) and top_sig not in ov_sw_sigs and (rem_w_sw >= 0.25 or wave >= 1 or max_waves_lim == 1):
                     try:
                         sw_bud_w = max(0.25, min(max(0.25, float(sa_time) * 0.6), rem_w_sw if rem_w_sw >= 0.25 else 0.4))
                         sw_p = remove_dead_ops(
@@ -7125,7 +7194,7 @@ def gpu_native_solve_puzzle(
                             top_c = min([top_c, sw_p], key=len)
                     except Exception as exc_gsw:
                         diag_warn("gpu_native_setwalk", f"{puzzle.id} wave={wave} setwalk failed", exc_gsw)
-                if sa_time > 0.0 and (wave >= 1 or max_waves_lim == 1 or time.perf_counter() < w_cpu_end):
+                if sa_time > 0.0 and (not unchanged_w0_seed) and (wave >= 1 or max_waves_lim == 1 or time.perf_counter() < w_cpu_end):
                     try:
                         sa_p = remove_dead_ops(
                             puzzle,
@@ -7332,6 +7401,7 @@ def _gpu_rpc_probe_queries(
     alt_base_vals: Optional[list[int]] = None,
     residual_hops: int = 3,
     require_nvrtc: bool = False,
+    base_costs: Optional[dict[int, int]] = None,
 ) -> dict[int, tuple[int, list[tuple[str, int, int, int]]]]:
     if _GPU_RPC_CLIENT is None:
         return {}
@@ -7355,6 +7425,7 @@ def _gpu_rpc_probe_queries(
             "enable_stage2": bool(enable_stage2),
             "residual_hops": int(residual_hops),
             "require_nvrtc": bool(require_nvrtc),
+            "base_costs": base_costs,
         }
 
     shards = (
@@ -7478,6 +7549,7 @@ def _gpu_server_loop(
                         out_topk=s_topk, out_tpair_edges=s_tp, out_hubs=s_hubs,
                         tpair_targets=pl["tpair_targets"], enable_stage2=pl["enable_stage2"],
                         residual_hops=pl["residual_hops"], require_nvrtc=pl["require_nvrtc"],
+                        base_costs=pl.get("base_costs"),
                     )
                     out_val = (res_d, s_topk, s_tp, s_hubs)
             except Exception as exc_rpc:

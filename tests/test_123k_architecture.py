@@ -2780,6 +2780,87 @@ def test_audit_fixes_rpc_dedup_strict_gpu_and_notebook_stream_helper():
         assert "subprocess.run(" not in srcs
 
 
+def test_v5_degradation_fixes_pacing_u_scan_sort_and_y_bank_stratification():
+    """Verify cold-start-adjusted adaptive pacing, sorted Universal U scan_vals, and <=31b stratified y_bank."""
+    import ctypes
+    import numpy as np
+    import src.ml_structural_gbm as gbm
+    import src.solvers.fast_engine as fe
+    import src.mitm2_engine as m2
+
+    # 1. Cold-start init_elapsed_s=220s must NOT trigger phantom Proj=725m throttling
+    m_norm = gbm.compute_adaptive_time_multiplier(
+        10, 1000, 434.0, done_weight=400.0, total_weight=18_000.0, init_elapsed_s=220.0,
+    )
+    assert m_norm >= 1.25, f"Expected unthrottled pacing multiplier after excluding 220s cold start, got {m_norm}"
+    u_rep = gbm.analyze_resource_utilization(
+        done=10, total_puzzles=1000, elapsed_s=434.0, init_elapsed_s=220.0,
+        ram_tm={"total_gb": 31.35, "used_gb": 8.48, "proc_rss_gb": 3.19},
+    )
+    assert u_rep["proj_total_min"] < 400.0 and u_rep["kaggle_margin_min"] > 140.0
+
+    # 2. Universal U scan_vals must be strictly ascending (prevents 2^32 early-break in fe_mitm_probe)
+    clib = fe.get_clib()
+    if clib is not None:
+        u_ptr = clib.fe_univ_create(ctypes.c_uint32(2_000_000), ctypes.c_uint32(23), ctypes.c_int(2))
+        assert u_ptr
+        try:
+            ns = int(clib.fe_scan_size(u_ptr))
+            assert ns > 1000
+            buf = (ctypes.c_uint64 * ns)()
+            got = int(clib.fe_dict_copy_scan(u_ptr, buf))
+            assert got == ns
+            vals = list(buf[:got])
+            assert all(vals[i] <= vals[i + 1] for i in range(len(vals) - 1)), "u->scan_vals must be sorted"
+        finally:
+            clib.fe_dict_free(u_ptr)
+
+    # 3. Stratified _build_y_bank retains dense <=31b multipliers even when >32b pool dominates
+    class _FakeNpCp:
+        uint64 = np.uint64
+        uint8 = np.uint8
+        int64 = np.int64
+        bool_ = np.bool_
+        @staticmethod
+        def asarray(x, dtype=None):
+            return np.asarray(x, dtype=dtype)
+        @staticmethod
+        def arange(*a, **k):
+            return np.arange(*a, **k)
+        @staticmethod
+        def zeros(*a, **k):
+            return np.zeros(*a, **k)
+        @staticmethod
+        def ones(*a, **k):
+            return np.ones(*a, **k)
+        @staticmethod
+        def empty(*a, **k):
+            return np.empty(*a, **k)
+        @staticmethod
+        def concatenate(xs):
+            return np.concatenate(xs)
+        @staticmethod
+        def sort(x):
+            return np.sort(x)
+        @staticmethod
+        def searchsorted(a, v):
+            return np.searchsorted(a, v)
+        @staticmethod
+        def ascontiguousarray(x):
+            return np.ascontiguousarray(x)
+
+    lo_vals = np.arange(10, 200_010, dtype=np.uint64)
+    hi_vals = (1 << 33) + np.arange(1, 2_000_001, dtype=np.uint64)
+    pool_g = np.concatenate([lo_vals, hi_vals])
+    cost_g = np.full(len(pool_g), 3, dtype=np.uint8)
+    s0_g = np.array([1, 2, 3], dtype=np.uint64)
+    s1_g = np.array([4, 5, 6], dtype=np.uint64)
+    y_arr, _ = m2._build_y_bank(_FakeNpCp(), pool_g, cost_g, s0_g, s1_g, 1000, 0, np.uint64(3), 7)
+    lo_kept = int(np.sum(y_arr < (1 << 32)))
+    assert lo_kept >= 500, f"Expected >=50% <=31b multipliers in stratified y_arr, got {lo_kept}/{len(y_arr)}"
+
+
+
 
 
 
