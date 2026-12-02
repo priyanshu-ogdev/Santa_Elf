@@ -27,8 +27,8 @@ def test_ram_profiles_monotonic_and_bounded():
     assert p_16g["mode"] == "high_ram_16g"
     assert p_kag["mode"] == "kaggle_high_ram"
     # Kaggle 30GB CoW + per-worker budget bounds
-    assert p_kag["univ_cap"] == 240_000_000
-    assert p_kag["univ_ht_pow"] == 29
+    assert p_kag["univ_cap"] == 380_000_000
+    assert p_kag["univ_ht_pow"] == 30
     assert p_12g["local_cap"] == 6_000_000
     assert p_kag["local_scan"] <= p_kag["local_cap"]
 

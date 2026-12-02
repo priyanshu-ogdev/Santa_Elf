@@ -201,9 +201,11 @@ def test_kaggle_high_ram_profile_and_d2_s0_expansion():
     from src.solvers.fast_engine import get_ram_profile
     prof = get_ram_profile(30.0)
     assert prof["mode"] == "kaggle_high_ram"
-    assert prof["univ_cap"] == 260_000_000 and prof["univ_ht_pow"] == 29
-    assert prof["local_cap"] == 28_000_000 and prof["local_ht_pow"] == 26
-    assert prof["p2_cap"] == 24_000_000
+    assert prof["univ_cap"] == 380_000_000 and prof["univ_ht_pow"] == 30
+    assert prof["local_cap"] == 44_000_000 and prof["local_ht_pow"] == 27
+    assert prof["p2_cap"] == 32_000_000
+    assert prof["per_bucket"] == 520_000
+    assert prof["local_scan"] == 12_000_000
     assert prof["mitm2_max_nodes"] == 2_000_000
     assert prof["gpu_mitm2_pool"] == 266_000_000
 
@@ -2658,7 +2660,7 @@ def test_compiler_timebox_weighted_pacing_and_dual_gpu_probe_lat_balance():
     )
     assert 1.0 <= m_early <= 1.75
 
-    # 3. probe_persistent_gpu1_lattice load-balances across GPU0 and GPU1 when busy_arr is active
+    # 3. probe_persistent_gpu1_lattice ALWAYS targets GPU n_g-1 (GPU 1 hosts the single Persistent Lattice)
     q0, q1 = queue.Queue(), queue.Queue()
     rep0, rep1 = queue.Queue(), queue.Queue()
     busy = mp.Array("i", [0, 3])
@@ -2685,7 +2687,7 @@ def test_compiler_timebox_weighted_pacing_and_dual_gpu_probe_lat_balance():
         m2.set_gpu_rpc_client(1, [q0, q1], [rep0, rep1], n_gpus=2, busy_arr=busy)
         m2._GPU_SERVER_LOCAL = False
         m2.probe_persistent_gpu1_lattice([100], [1], 1000)
-        assert seen_q == [0]  # Picked less-loaded GPU0 instead of overloaded GPU1 (busy[1]=3)
+        assert seen_q == [1]  # Must route strictly to GPU 1 where Persistent Lattice lives
     finally:
         q0.put(None)
         q1.put(None)
@@ -3650,6 +3652,179 @@ def test_signed_tree_growth_res_hback_and_rpc_overlap(monkeypatch):
     assert out_prog is not None and verify_program(p_ov, out_prog).valid
     assert len(ov_threads) == 1 and ov_threads[0] != threading.get_ident()
     assert ("+", 1009, 1013, 2022) in captured_extra_recipes
+
+
+def test_audit_remediation_phase1_to_phase3_upgrades(monkeypatch):
+    """
+    Regression test for full architecture remediation (Phases 1-3):
+      1. dag_compiler._allocate_schedule supports DAG-diamond eviction victims (`u in seen`)
+      2. H_back CUDA kernels encode 61-bit values (2^60 <= vl < 2^61) across 8 lanes without bit-60 corruption
+      3. Single Persistent Lattice pinned on GPU `n_g - 1` (`start_gpu_servers`) + `>= 40b` 266M VRAM gating
+      4. C99 disjoint lock-free CAS `fe_univ_create` & `bd_is_shm_ptr` leak guard
+      5. Signed egglog rules, recombiner spill-relief local bypasses, 480m adaptive pacing & Round-2 resident GPU discovery
+    """
+    import ctypes
+    import inspect
+    import shutil
+    import subprocess
+    import tempfile
+    import numpy as np
+    import src.dag_compiler as dc
+    import src.egraph_engine as eg
+    import src.mitm2_engine as m2
+    import src.ml_structural_gbm as gbm
+    import src.orchestrator as orch
+    import src.solvers.dag_synthesizer as ds_mod
+    import src.solvers.fast_engine as fe
+    from src.solvers import fallback
+    from src.utils import Puzzle
+    from src.verifier import verify_program
+
+    # 1. DAG-diamond victim rematerialization (`u in seen` continue instead of ok=False)
+    p_dia = Puzzle("diamond_evict", [2, 3], [22, 23, 38], 1000, registers=5)
+    defs_dia = {
+        5: ("+", 2, 3),     # shared diamond base
+        7: ("+", 5, 2),
+        8: ("+", 5, 3),
+        15: ("+", 7, 8),    # diamond victim whose cone reaches 5 via both 7 and 8
+        22: ("+", 15, 7),
+        23: ("+", 15, 8),
+        29: ("+", 22, 7),
+        38: ("+", 23, 15),
+    }
+    prog_dia = dc._allocate_schedule(p_dia, [5, 7, 8, 15, 22, 23, 29, 38], defs_dia)
+    assert verify_program(p_dia, prog_dia).valid
+
+    # 2. H_back 61-bit boundary (`2^60 <= vl < 2^61`, bit-60 value u with lanes 0..7)
+    gxx = shutil.which("g++")
+    if gxx is not None:
+        harness = r"""
+#include <cstdint>
+#define __global__
+#define __device__
+#define __forceinline__ inline
+#define __restrict__
+struct dim3_s { unsigned int x; } blockIdx{0}, threadIdx{0};
+struct dim3_b { unsigned int x; } blockDim{256};
+static inline unsigned long long atomicCAS(unsigned long long* addr, unsigned long long cmp, unsigned long long val) {
+    unsigned long long old = *addr;
+    if (old == cmp) *addr = val;
+    return old;
+}
+static inline unsigned long long atomicMin(unsigned long long* addr, unsigned long long val) {
+    unsigned long long old = *addr;
+    if (val < old) *addr = val;
+    return old;
+}
+static inline unsigned int atomicAdd(unsigned int* addr, unsigned int val) {
+    unsigned int old = *addr;
+    *addr = old + val;
+    return old;
+}
+""" + m2._CUDA_MITM_SRC + r"""
+extern "C" int run_61b_test(
+    const unsigned long long* pool_v, const unsigned char* pool_c, unsigned int n_pool,
+    const unsigned long long* tgts, unsigned int n_tgt,
+    const unsigned long long* m_vals, const unsigned char* m_costs, unsigned int n_m,
+    unsigned long long vl,
+    unsigned long long* ht_b_key, unsigned int* ht_b_slot, unsigned long long b_mask,
+    unsigned long long* b_vals, unsigned long long* b_meta, unsigned int* b_cnt, unsigned int max_b,
+    unsigned long long* meet_best
+) {
+    unsigned long long tot_d1 = (unsigned long long)n_tgt * n_m;
+    for (unsigned long long t = 0; t < tot_d1; ++t) {
+        blockIdx.x = (unsigned int)(t / 256ULL); threadIdx.x = (unsigned int)(t % 256ULL);
+        k_back_expand_d1(tgts, n_tgt, m_vals, m_costs, n_m, vl, ht_b_key, ht_b_slot, b_mask, b_vals, b_meta, b_cnt, max_b);
+    }
+    unsigned int nb = (*b_cnt < max_b) ? *b_cnt : max_b;
+    for (unsigned int pi = 0; pi < n_pool; ++pi) {
+        blockIdx.x = pi / 256U; threadIdx.x = pi % 256U;
+        k_fwd_meet_back(pool_v, pool_c, n_pool, ht_b_key, ht_b_slot, b_mask, b_meta, nb, n_tgt, meet_best);
+    }
+    return 0;
+}
+"""
+        tmp = tempfile.NamedTemporaryFile(suffix=".cpp", delete=False, mode="w")
+        tmp.write(harness)
+        tmp.close()
+        so = tmp.name.replace(".cpp", ".dll" if os.name == "nt" else ".so")
+        try:
+            flags = ["-static", "-static-libgcc", "-static-libstdc++"] if os.name == "nt" else ["-fPIC"]
+            subprocess.check_call([gxx, "-O2", "-shared", "-std=c++17", "-Wall", "-Werror", *flags, tmp.name, "-o", so])
+            cl61 = ctypes.CDLL(so)
+            u64p = ctypes.POINTER(ctypes.c_uint64)
+            u32p = ctypes.POINTER(ctypes.c_uint32)
+            u8p = ctypes.POINTER(ctypes.c_uint8)
+            cl61.run_61b_test.argtypes = [
+                u64p, u8p, ctypes.c_uint, u64p, ctypes.c_uint, u64p, u8p, ctypes.c_uint,
+                ctypes.c_uint64, u64p, u32p, ctypes.c_uint64, u64p, u64p, u32p, ctypes.c_uint, u64p,
+            ]
+            vl_61 = (1 << 60) + 1_000_000
+            v_bit60 = (1 << 60) + 100
+            pool_v = np.array([2, 5, v_bit60], dtype=np.uint64)
+            pool_c = np.array([0, 0, 3], dtype=np.uint8)
+            tgts = np.array([v_bit60 + 5, 1000, 1001, 1002, v_bit60 + 2, 1003, 1004, v_bit60 - 2], dtype=np.uint64)
+            m_vals = np.array([2, 5], dtype=np.uint64)
+            m_costs = np.array([0, 0], dtype=np.uint8)
+            ht_bk = np.zeros(4096, dtype=np.uint64)
+            ht_bs = np.zeros(4096, dtype=np.uint32)
+            b_vals = np.zeros(2048, dtype=np.uint64)
+            b_meta = np.zeros(2048, dtype=np.uint64)
+            b_cnt = np.zeros(1, dtype=np.uint32)
+            meet_best = np.full(8 * 16, np.uint64(0xFFFFFFFFFFFFFFFF), dtype=np.uint64)
+            cl61.run_61b_test(
+                pool_v.ctypes.data_as(u64p), pool_c.ctypes.data_as(u8p), len(pool_v),
+                tgts.ctypes.data_as(u64p), len(tgts),
+                m_vals.ctypes.data_as(u64p), m_costs.ctypes.data_as(u8p), len(m_vals),
+                vl_61, ht_bk.ctypes.data_as(u64p), ht_bs.ctypes.data_as(u32p), 4095,
+                b_vals.ctypes.data_as(u64p), b_meta.ctypes.data_as(u64p), b_cnt.ctypes.data_as(u32p), 2048,
+                meet_best.ctypes.data_as(u64p),
+            )
+            assert any(int(x) != 0xFFFFFFFFFFFFFFFF for x in meet_best[4 * 16 : 5 * 16])
+            assert any(int(x) != 0xFFFFFFFFFFFFFFFF for x in meet_best[7 * 16 : 8 * 16])
+        finally:
+            for p_rm in (tmp.name, so):
+                if os.path.exists(p_rm):
+                    try:
+                        os.remove(p_rm)
+                    except OSError:
+                        pass
+
+    # 3. Single Persistent Lattice pinned on GPU `n_g - 1` + >=40b 266M VRAM gating
+    assert "(d_id == n_g - 1)" in inspect.getsource(m2.start_gpu_servers)
+    p44 = Puzzle(
+        "unlock_44b", [2, 3],
+        [((1 << 42) + i * 1009) for i in range(6)],
+        (1 << 44) - 1, registers=48,
+    )
+    seed_p44 = fallback.solve(p44)
+    seen_44 = []
+    monkeypatch.setattr(orch, "has_gpu_mitm", lambda: True)
+    monkeypatch.setattr(orch, "set_gpu_multi_active", lambda _v: None)
+    monkeypatch.setattr(orch, "probe_persistent_gpu1_lattice", lambda *a, **k: 0)
+    monkeypatch.setattr(orch, "gpu_discover_puzzle_edges", lambda *a, **k: [])
+    monkeypatch.setattr(ds_mod, "solve", lambda *_a, **_k: seed_p44)
+    monkeypatch.setattr(orch, "gpu_native_solve_puzzle", lambda puzzle, **kw: (seen_44.append(kw), seed_p44)[1])
+    prog_44, _ = orch._solve_puzzle_with_telemetry(p44, sa_time=0.0, ram_gb=32.0, require_gpu=True)
+    assert verify_program(p44, prog_44).valid
+    assert seen_44 and seen_44[0]["wave_max_cap"] == 266_000_000 and seen_44[0]["max_s2"] == 266_000_000
+
+    # 4. C99 disjoint CAS U + bd_is_shm_ptr leak guard + 480m pacing
+    assert "bd_is_shm_ptr" in fe._C_SOURCE and "__atomic_compare_exchange_n" in fe._C_SOURCE
+    assert "w->d6_end + tid * stride_i" in fe._C_SOURCE
+    assert gbm.compute_adaptive_time_multiplier(100, 1000, 1200.0) >= 0.65
+
+    # 5. Signed egglog subtraction identity + Round-2 resident VRAM cb hook
+    p_eg = Puzzle("eg_signed_sub", [100, 17, 13], [30, 70], 10_000)
+    defs_eg = {
+        83: ("-", 100, 17),
+        70: ("-", 83, 13),   # (100 - 17) - 13 -> 100 - (17 + 13)
+        30: ("+", 17, 13),
+    }
+    edges_eg = eg.extract_egglog_edges(p_eg, [defs_eg], max_iters=2, time_budget=0.5)
+    assert ("-", 100, 30, 70) in edges_eg
+    assert "round2_expand_fn" in inspect.getsource(m2._gpu_probe_queries)
+
 
 
 

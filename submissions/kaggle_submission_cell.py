@@ -1394,7 +1394,9 @@ def _allocate_schedule(
                     if u not in seeds and death_get(u, 10**9) < nxt:
                         dying_pen += 0.65
                     continue
-                if u in seeds or u in seen:
+                if u in seen:
+                    continue
+                if u in seeds:
                     ok = False
                     break
                 seen.add(u)
@@ -3750,14 +3752,14 @@ def get_ram_profile(ram_gb: str | float = "auto") -> dict[str, int | float | str
         return {
             "mode": "kaggle_high_ram",
             "eff_gb": eff_gb,
-            "univ_cap": 260_000_000,
-            "univ_ht_pow": 29,
-            "local_cap": 28_000_000,
-            "local_ht_pow": 26,
-            "local_scan": 8_000_000,
-            "per_bucket": 280_000,
-            "mitm_div_scan": 340_000,
-            "p2_cap": 24_000_000,
+            "univ_cap": 380_000_000,
+            "univ_ht_pow": 30,
+            "local_cap": 44_000_000,
+            "local_ht_pow": 27,
+            "local_scan": 12_000_000,
+            "per_bucket": 520_000,
+            "mitm_div_scan": 400_000,
+            "p2_cap": 32_000_000,
             "bidir_divs": 4800,
             "smooth_offset_lim": 240,
             "milp_max_edges": 7_500,
@@ -3945,7 +3947,7 @@ typedef struct {
     /* POSIX MAP_SHARED zero-wait fork() Universal arena state */
     int       shm_ready;
     size_t    shm_bytes;
-    uint32_t  shm_ht_words;
+    uint64_t  shm_ht_words;
     uint32_t  shm_scan_cap;
     uint32_t  shm_bloom_words;
 } BigDict;
@@ -4073,11 +4075,35 @@ static void radix_sort_sp(SortPair *a, uint32_t n) {
     free(tmp);
 }
 
+static inline int bd_is_shm_ptr(const BigDict *d, const void *p) {
+    if (!d || d->shm_bytes == 0 || !p) return 0;
+    uintptr_t pu = (uintptr_t)p, du = (uintptr_t)d;
+    return pu >= du && pu < (du + (uintptr_t)d->shm_bytes);
+}
+
 static void free_bigdict(BigDict *d) {
     if (!d) return;
 #ifndef _WIN32
     if (d->shm_bytes > 0) {
-        munmap(d, d->shm_bytes);
+        void *sv = bd_is_shm_ptr(d, d->scan_vals) ? NULL : d->scan_vals;
+        void *sc = bd_is_shm_ptr(d, d->scan_costs) ? NULL : d->scan_costs;
+        void *sl = bd_is_shm_ptr(d, d->scan_lut) ? NULL : d->scan_lut;
+        void *t8v = bd_is_shm_ptr(d, d->tier8_vals) ? NULL : d->tier8_vals;
+        void *t8c = bd_is_shm_ptr(d, d->tier8_costs) ? NULL : d->tier8_costs;
+        void *blm = bd_is_shm_ptr(d, d->bloom) ? NULL : d->bloom;
+        void *dm1 = bd_is_shm_ptr(d, d->db_m1) ? NULL : d->db_m1;
+        void *dm2 = bd_is_shm_ptr(d, d->db_m2) ? NULL : d->db_m2;
+        void *p2v = bd_is_shm_ptr(d, d->p2_vals) ? NULL : d->p2_vals;
+        void *p2i = bd_is_shm_ptr(d, d->p2_ri) ? NULL : d->p2_ri;
+        void *p2j = bd_is_shm_ptr(d, d->p2_rj) ? NULL : d->p2_rj;
+        void *p2l = bd_is_shm_ptr(d, d->p2_lut) ? NULL : d->p2_lut;
+        void *cdi = bd_is_shm_ptr(d, d->cheap_div_idx) ? NULL : d->cheap_div_idx;
+        void *cdc = bd_is_shm_ptr(d, d->cheap_div_cost) ? NULL : d->cheap_div_cost;
+        size_t sbytes = d->shm_bytes;
+        free(sv); free(sc); free(sl); free(t8v); free(t8c); free(blm);
+        free(dm1); free(dm2); free(p2v); free(p2i); free(p2j); free(p2l);
+        free(cdi); free(cdc);
+        munmap(d, sbytes);
         return;
     }
 #endif
@@ -4103,7 +4129,7 @@ static void free_bigdict(BigDict *d) {
 }
 
 static BigDict* alloc_bigdict(uint32_t cap, uint32_t ht_pow, uint64_t vl) {
-    if (cap > 260000000U) cap = 260000000U;
+    if (cap > 420000000U) cap = 420000000U;
     if (ht_pow < 12U) ht_pow = 12U;
     while ((1ULL << ht_pow) < (uint64_t)cap * 2ULL && ht_pow < 31U) ht_pow++;
     BigDict *d = (BigDict *)calloc(1, sizeof(BigDict));
@@ -4241,40 +4267,48 @@ typedef struct {
 static inline void univ_par_add(UnivWorkerArg *w, uint64_t v, uint32_t pa, uint32_t pb, uint8_t op, uint8_t cost) {
     BigDict *d = w->d;
     if (v == 0 || v > d->vl || w->local_n >= w->max_idx) return;
+    if (d->seen_bits_arr && v < d->seen_lim && (d->seen_bits_arr[v >> 6] & (1ULL << (v & 63U)))) return;
     int bl = bl64(v);
     if (w->bcap[bl] > 0 && w->bcnt[bl] >= w->bcap[bl]) return;
 
     uint64_t hv = hash64(v);
     uint32_t sh = (uint32_t)(hv >> 58) & (N_SHARDS - 1);
-    if ((int)(sh % (uint32_t)w->n_threads) != w->tid) return;
-    if (d->seen_bits_arr && v < d->seen_lim && (d->seen_bits_arr[v >> 6] & (1ULL << (v & 63U)))) return;
-
     uint32_t sb = sh << d->shard_shift;
     uint32_t sm = d->shard_mask;
     uint32_t h = (uint32_t)hv & sm;
-    for (;;) {
-        int32_t idx = d->ht[sb | h];
-        if (idx < 0) break;
-        if (d->vals[idx] == v) return;
+    uint32_t slot = w->base_idx + w->local_n;
+    d->vals[slot] = v;
+    d->meta[slot] = pack_meta(pa, pb, op, cost);
+    for (uint32_t pr = 0U; pr <= sm; pr++) {
+        int32_t idx = __atomic_load_n(&d->ht[sb | h], __ATOMIC_ACQUIRE);
+        if (idx < 0) {
+            int32_t expected = -1;
+            if (__atomic_compare_exchange_n(&d->ht[sb | h], &expected, (int32_t)slot, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                w->local_n++;
+                w->bcnt[bl]++;
+                return;
+            }
+            idx = expected;
+        }
+        if (idx >= 0 && d->vals[idx] == v) return;
         h = (h + 1U) & sm;
     }
-    uint32_t idx = w->base_idx + w->local_n++;
-    d->vals[idx] = v;
-    d->meta[idx] = pack_meta(pa, pb, op, cost);
-    d->ht[sb | h] = (int32_t)idx;
-    w->bcnt[bl]++;
 }
 
 static void univ_worker_body(UnivWorkerArg *w) {
     BigDict *d = w->d;
+    uint32_t nt = (uint32_t)(w->n_threads > 0 ? w->n_threads : 1);
+    uint32_t tid = (uint32_t)(w->tid >= 0 ? w->tid : 0);
     uint32_t d5 = w->d5_end;
-    uint32_t j_lim = d5 < 520U ? d5 : 520U;
+    uint32_t j_cap = (d->cap >= 200000000U) ? 680U : 520U;
+    uint32_t j_lim = d5 < j_cap ? d5 : j_cap;
     uint32_t pa_end = w->phase_a_end;
     uint32_t span_b = (pa_end > w->d6_end) ? (pa_end - w->d6_end) : 0U;
-    uint32_t stride_i = (span_b > 220000U) ? (span_b / 220000U) : 1U;
+    uint32_t target_is = (d->cap >= 200000000U) ? 900000U : 440000U;
+    uint32_t stride_i = (span_b > target_is) ? (span_b / target_is) : 1U;
     if (stride_i < 1U) stride_i = 1U;
     uint64_t since_add = 0ULL;
-    for (uint32_t i = w->d6_end; i < pa_end && w->local_n < w->max_idx; i += stride_i) {
+    for (uint32_t i = w->d6_end + tid * stride_i; i < pa_end && w->local_n < w->max_idx; i += nt * stride_i) {
         uint64_t a = d->vals[i];
         if (a == 0ULL || bl64(a) > 40) continue;
         uint32_t prev_n = w->local_n;
@@ -4292,23 +4326,24 @@ static void univ_worker_body(UnivWorkerArg *w) {
         }
         if ((w->local_n - prev_n) < 6U) {
             since_add += j_lim;
-            if (since_add > 350000ULL) break;
+            if (since_add > 450000ULL) break;
         } else {
             since_add = 0ULL;
         }
     }
-    /* Parallel Phase C: bounded Phase A x d6 fallback across threads to top up 25..36b bands quickly */
-    if (w->local_n < (w->max_idx * 90U) / 100U && pa_end > w->d6_end) {
-        uint32_t stride_a = (pa_end - w->d6_end) > 6000U ? ((pa_end - w->d6_end) / 6000U) : 1U;
+    /* Parallel Phase C: disjoint-partitioned Phase A x d6 fallback to saturate high-value bands quickly */
+    if (w->local_n < (w->max_idx * 94U) / 100U && pa_end > w->d6_end) {
+        uint32_t tgt_ca = (d->cap >= 200000000U) ? 24000U : 10000U;
+        uint32_t stride_a = span_b > tgt_ca ? (span_b / tgt_ca) : 1U;
         uint32_t stride_b = (w->d6_end - d5) > 900U ? ((w->d6_end - d5) / 900U) : 1U;
         uint64_t since_c = 0ULL;
-        for (uint32_t i = w->d6_end; i < pa_end && w->local_n < w->max_idx; i += stride_a) {
+        for (uint32_t i = w->d6_end + tid * stride_a; i < pa_end && w->local_n < w->max_idx; i += nt * stride_a) {
             uint64_t a = d->vals[i];
-            if (a == 0ULL || bl64(a) > 36) continue;
+            if (a == 0ULL || bl64(a) > 38) continue;
             uint32_t prev_c = w->local_n;
             for (uint32_t j = d5; j < w->d6_end && w->local_n < w->max_idx; j += stride_b) {
                 uint64_t b = d->vals[j];
-                if (bl64(b) > 36) continue;
+                if (bl64(b) > 38) continue;
                 u128 p = (u128)a * (u128)b;
                 if (p <= (u128)d->vl) univ_par_add(w, (uint64_t)p, i, j, OP_MUL, 9);
                 u128 s = (u128)a + (u128)b;
@@ -4321,11 +4356,15 @@ static void univ_worker_body(UnivWorkerArg *w) {
             }
             if ((w->local_n - prev_c) < 3U) {
                 since_c += 900ULL;
-                if (since_c > 250000ULL) break;
+                if (since_c > 320000ULL) break;
             } else {
                 since_c = 0ULL;
             }
         }
+    }
+    if (w->local_n < w->max_idx) {
+        d->vals[w->base_idx + w->local_n] = 0ULL;
+        d->meta[w->base_idx + w->local_n] = 0ULL;
     }
 }
 
@@ -4457,21 +4496,23 @@ static void _populate_univ_bigdict(BigDict *d, int n_threads) {
         }
     }
     if (d->scan_vals && d->scan_costs) {
+        uint32_t lim_lo = max_udiv / 3U;
+        uint32_t lim_mid = max_udiv - lim_lo;
         uint32_t cnt_lo = 0, cnt_mid = 0, out_u = 0;
         for (uint32_t k = 1; k < cap && out_u < max_udiv; k++) {
             uint64_t v = d->vals[k];
             if (v <= 1ULL) continue;
             int bl = bl64(v);
-            if (bl <= 23 && cnt_lo < 400000U) {
+            if (bl <= 23 && cnt_lo < lim_lo) {
                 d->scan_vals[out_u] = v;
                 d->scan_costs[out_u] = meta_cost(d->meta[k]);
                 cnt_lo++; out_u++;
-            } else if (bl >= 24 && bl <= 34 && cnt_mid < 800000U) {
+            } else if (bl >= 24 && bl <= 34 && cnt_mid < lim_mid) {
                 d->scan_vals[out_u] = v;
                 d->scan_costs[out_u] = meta_cost(d->meta[k]);
                 cnt_mid++; out_u++;
             }
-            if (cnt_lo >= 400000U && cnt_mid >= 800000U) break;
+            if (cnt_lo >= lim_lo && cnt_mid >= lim_mid) break;
         }
         if (out_u > 1U) {
             SortPair *sp_u = (SortPair *)malloc((size_t)out_u * sizeof(SortPair));
@@ -4510,7 +4551,7 @@ EXPORT void* fe_univ_alloc_shared(uint32_t cap, uint32_t ht_pow) {
     (void)cap; (void)ht_pow;
     return NULL;
 #else
-    if (cap > 260000000U) cap = 260000000U;
+    if (cap > 420000000U) cap = 420000000U;
     if (ht_pow < 12U) ht_pow = 12U;
     while ((1ULL << ht_pow) < (uint64_t)cap * 2ULL && ht_pow < 31U) ht_pow++;
     uint64_t ht_size = 1ULL << ht_pow;
@@ -4519,7 +4560,7 @@ EXPORT void* fe_univ_alloc_shared(uint32_t cap, uint32_t ht_pow) {
     else if (cap >= 6000000U) sbits = 27U;
     else if (cap >= 1500000U) sbits = 26U;
     size_t seen_words = (size_t)1ULL << (sbits - 6U);
-    uint32_t max_udiv = 1200000U;
+    uint32_t max_udiv = (cap >= 200000000U) ? 2400000U : 1200000U;
     uint32_t blm_words = (cap > 40000000U) ? (1U << 24) : (1U << 21);
 
     size_t sz_hd = (sizeof(BigDict) + 63ULL) & ~63ULL;
@@ -4558,7 +4599,7 @@ EXPORT void* fe_univ_alloc_shared(uint32_t cap, uint32_t ht_pow) {
     d->alloc_bytes = (uint64_t)tot;
     d->shm_ready = 0;
     d->shm_bytes = tot;
-    d->shm_ht_words = (uint32_t)ht_size;
+    d->shm_ht_words = (uint64_t)ht_size;
     d->shm_scan_cap = max_udiv;
     d->shm_bloom_words = blm_words;
     return d;
@@ -4786,6 +4827,7 @@ EXPORT void* fe_local_create(
     /* Layer 2: bounded representative pairs descending by bit-length */
     uint16_t l2_max = (cap >= 16000000U) ? 18U : ((cap >= 8000000U) ? 17U : 16U);
     uint32_t per_bl_rep = (cap >= 16000000U) ? 520U : ((cap >= 8000000U) ? 240U : 200U);
+    if (cap >= 36000000U) { l2_max = 19U; per_bl_rep = 680U; }
     int top_rep_bl = bl64(vl);
     int rep_hi_cap = (cap >= 8000000U) ? 60 : 52;
     if (top_rep_bl > rep_hi_cap) top_rep_bl = rep_hi_cap;
@@ -4835,6 +4877,7 @@ EXPORT void* fe_local_create(
         uint32_t j_lim_cap = (cap >= 16000000U) ? 1400U : 650U;
         uint32_t j_lim = base_end < j_lim_cap ? base_end : j_lim_cap;
         uint32_t max_i_span = (cap >= 16000000U) ? 450000U : ((cap >= 8000000U) ? 220000U : 150000U);
+        if (cap >= 36000000U) { l3a_bl = 56; j_lim_cap = 1600U; j_lim = base_end < j_lim_cap ? base_end : j_lim_cap; max_i_span = 680000U; }
         uint32_t i_step = (cur_n - base_end) > max_i_span ? ((cur_n - base_end) / max_i_span) : 1U;
         for (uint32_t i = base_end; i < cur_n && d->n < cap; i += i_step) {
             uint64_t a = d->vals[i];
@@ -10071,8 +10114,9 @@ def extract_features_v3(
                                 c_sg = 1
                                 c_gbl = g.bit_length()
                         pm = (sv_add, c_d_bl, c_sv_mul, c_r_bl, c_tight, c_sg, c_gbl)
-                        if len(pm_cache) < 131072:
-                            pm_cache[(u, rt)] = pm
+                        if len(pm_cache) >= 131072:
+                            pm_cache.clear()
+                        pm_cache[(u, rt)] = pm
                     sv_add, c_d_bl, c_sv_mul, c_r_bl, c_tight, c_sg, c_gbl = pm
                     if sv_add >= 6:
                         if sv_add > best_sv_rt:
@@ -11176,16 +11220,16 @@ def _build_policy_for_regime(puzzle: Puzzle, family: str, feats: list[float]) ->
         d_bud = 14.0
         s_cuts = 3 if deep_bridge else 2
     elif bits >= 48 and n_t >= 10:
-        w0_cap = 88_000_000 if family == "independent" else 72_000_000
-        w_max = 144_000_000 if family == "independent" else 120_000_000
+        w0_cap = 96_000_000 if family == "independent" else 80_000_000
+        w_max = 192_000_000 if family == "independent" else 160_000_000
         t_bud = 18.0 if family == "independent" else 14.0
         d_bud = 10.0
         s_cuts = 2 if (family == "independent" or deep_bridge) else 1
     elif bits >= 38:
-        w0_cap = 48_000_000
-        w_max = 96_000_000
-        t_bud = 10.0
-        d_bud = 7.0
+        w0_cap = 64_000_000
+        w_max = 160_000_000
+        t_bud = 11.0
+        d_bud = 7.5
         s_cuts = 2 if deep_bridge else 1
     else:
         w0_cap = 20_000_000
@@ -11230,7 +11274,7 @@ def compute_adaptive_time_multiplier(
     total_puzzles: int,
     elapsed_s: float,
     *,
-    target_wall_s: float = 30600.0,
+    target_wall_s: float = 28800.0,
     done_weight: Optional[float] = None,
     total_weight: Optional[float] = None,
     init_elapsed_s: float = 0.0,
@@ -11258,7 +11302,7 @@ def compute_adaptive_time_multiplier(
         rem = max(1, total_puzzles - done)
         allow_per = rem_budget / float(rem)
         ratio = allow_per / max(0.25, avg_per)
-    lo_floor = 0.85 if solve_el < float(target_wall_s) * 0.25 else 0.50
+    lo_floor = 0.65 if solve_el < float(target_wall_s) * 0.25 else 0.50
     return max(lo_floor, min(1.75, ratio))
 
 
@@ -16634,11 +16678,10 @@ __device__ __forceinline__ void hback_try_insert(
     if (*((const volatile unsigned int*)b_count) >= max_b) return;
     unsigned long long key = u;
     if (vl < (1ULL << 60)) {
-        key = u | (((unsigned long long)(ti & 3U)) << 61)
-                | (((unsigned long long)((ti >> 2) & 1U)) << 60)
-                | (((unsigned long long)((ti >> 3) & 1U)) << 63);
+        key = u | (((unsigned long long)(ti & 7U)) << 61)
+                | (((unsigned long long)((ti >> 3) & 1U)) << 60);
     } else if (vl < (1ULL << 61)) {
-        key = u | (((unsigned long long)(ti & 3U)) << 61);
+        key = u | (((unsigned long long)(ti & 7U)) << 61);
     }
     unsigned long long idx = m_hash64(key) & b_mask;
     for (unsigned int probe = 0U; probe < 96U; ++probe) {
@@ -16768,9 +16811,8 @@ void k_fwd_meet_back(
     unsigned int nl = (n_lanes < 1U) ? 1U : (n_lanes > 16U ? 16U : n_lanes);
     for (unsigned int lane = 0U; lane < nl; ++lane) {
         unsigned long long key = (nl > 1U)
-            ? (v | (((unsigned long long)(lane & 3U)) << 61)
-                 | (((unsigned long long)((lane >> 2) & 1U)) << 60)
-                 | (((unsigned long long)((lane >> 3) & 1U)) << 63))
+            ? (v | (((unsigned long long)(lane & 7U)) << 61)
+                 | (((unsigned long long)((lane >> 3) & 1U)) << 60))
             : v;
         unsigned long long idx = m_hash64(key) & b_mask;
         for (unsigned int probe = 0U; probe < 96U; ++probe) {
@@ -18008,6 +18050,7 @@ def _gpu_probe_queries(
     residual_hops: int = 3,
     require_nvrtc: bool = False,
     base_costs: Optional[dict[int, int]] = None,
+    round2_expand_fn=None,
 ) -> dict[int, tuple[int, list[tuple[str, int, int, int]]]]:
     """
     Batched CuPy CUDA MITM solver for arbitrary `(target, cost_cap, [(qv, bc, bop, bn), ...])`.
@@ -18150,7 +18193,7 @@ def _gpu_probe_queries(
                 if callable(mem_info_fn):
                     try:
                         free_b, total_b = mem_info_fn()
-                        safe_vram = max(256 << 20, min(int(free_b) - (420 << 20), int(total_b * 0.915)))
+                        safe_vram = max(256 << 20, min(int(free_b) - (420 << 20), int(total_b * 0.92)))
                         eff_max_s2 = min(eff_max_s2, max(200_000, int(max(0, safe_vram - (2 << 30))) // 22))
                     except Exception:
                         pass
@@ -18158,7 +18201,7 @@ def _gpu_probe_queries(
                     cp.get_default_memory_pool().set_limit(size=int(safe_vram))
                 except Exception:
                     try:
-                        cp.get_default_memory_pool().set_limit(fraction=0.91)
+                        cp.get_default_memory_pool().set_limit(fraction=0.92)
                     except Exception:
                         pass
 
@@ -18245,7 +18288,7 @@ def _gpu_probe_queries(
                             nb_t = b_e - b_s
                             rem_e = max(1, stop_t - cur_c)
                             est_p = (na_t * (na_t + 1) // 2) if same_s else (na_t * nb_t)
-                            a_step = max(1, min(na_t, est_p // max(1, rem_e * 2))) if est_p > rem_e * 3 else 1
+                            a_step = max(1, min(na_t, est_p // max(1, rem_e * 8))) if est_p > rem_e * 10 else 1
                             a_off = (y_shard_offset % a_step) if (a_step > 1) else 0
                             a_cnt = ((a_e - (a_s + a_off) + a_step - 1) // a_step) if (a_s + a_off < a_e) else 0
                             ak = 0
@@ -18314,27 +18357,27 @@ def _gpu_probe_queries(
                         l2_e = _expand_bfs(n_0, eff_l1, 0, n_bfs_roots, 0, c_l2, max_n_native)
                         l3_e = l2_e
                         if max_cost_pool >= 3 and l3_e < max_n_native:
-                            _expand_bfs(n_0, l1_cross_top, n_0, l1_cross_top, 1, c_l3, int(max_n_native * 0.45))
-                            l3_e = _expand_bfs(eff_l1, l2_e, 0, n_bfs_roots, 0, c_l3, int(max_n_native * 0.65))
+                            _expand_bfs(n_0, l1_cross_top, n_0, l1_cross_top, 1, c_l3, int(max_n_native * 0.50))
+                            l3_e = _expand_bfs(eff_l1, l2_e, 0, n_bfs_roots, 0, c_l3, int(max_n_native * 0.72))
                         l4_e = l3_e
                         if max_cost_pool >= 4 and l4_e < max_n_native:
-                            _expand_bfs(eff_l1, l2_e, n_0, l1_cross_top, 0, c_l4, int(max_n_native * 0.85))
+                            _expand_bfs(eff_l1, l2_e, n_0, l1_cross_top, 0, c_l4, int(max_n_native * 0.88))
                             l4_e = _expand_bfs(l2_e, l3_e, 0, n_bfs_roots, 0, c_l4, max_n_native)
                         l5_e = l4_e
                         if max_cost_pool >= 5 and l4_e < max_n_native:
-                            l5_e = _expand_bfs(l2_e, l3_e, n_0, l1_cross_top, 0, c_l5, int(max_n_native * 0.90))
+                            l5_e = _expand_bfs(l2_e, l3_e, n_0, l1_cross_top, 0, c_l5, int(max_n_native * 0.92))
                             if l5_e < max_n_native:
                                 l5_e = _expand_bfs(l3_e, l4_e, 0, n_bfs_roots, 0, c_l5, max_n_native)
                         l6_top = l5_e
                         if max_cost_pool >= 6 and l5_e < max_n_native:
-                            l6_top = _expand_bfs(l2_e, l3_e, n_0, l2_e, 0, c_l6, int(max_n_native * 0.88))
+                            l6_top = _expand_bfs(l2_e, l3_e, n_0, l2_e, 0, c_l6, int(max_n_native * 0.94))
                             if l6_top < max_n_native:
                                 l6_top = _expand_bfs(l3_e, l4_e, n_0, l1_cross_top, 0, c_l6, max_n_native)
                             if l6_top < max_n_native:
                                 l6_top = _expand_bfs(l4_e, l5_e, 0, n_bfs_roots, 0, c_l6, max_n_native)
-                        if max_cost_pool >= 5 and l6_top < int(max_n_native * 0.85) and l5_e > l4_e:
+                        if max_cost_pool >= 5 and l6_top < int(max_n_native * 0.92) and l5_e > l4_e:
                             l6_top = _expand_bfs(l4_e, l5_e, n_0, l1_cross_top, 0, min(20, c_l6 + 2), max_n_native)
-                            if l6_top < int(max_n_native * 0.85) and l6_top > l5_e:
+                            if l6_top < int(max_n_native * 0.92) and l6_top > l5_e:
                                 _expand_bfs(l5_e, l6_top, 0, n_bfs_roots, 0, min(20, c_l6 + 2), max_n_native)
 
                         n_dict = min(int(d_count.item()), dict_alloc)
@@ -18346,7 +18389,7 @@ def _gpu_probe_queries(
                         ht_bytes_cur = (1 << ht_pow) * 8
                         dict_bytes_cur = int(dict_alloc) * 16
                         avail_zc = max(0, int(safe_vram) - ht_bytes_cur - dict_bytes_cur)
-                        use_zero_copy = bool(is_real_cupy and avail_zc >= int(n_dict) * 14 + (1280 << 20))
+                        use_zero_copy = bool(is_real_cupy and avail_zc >= int(n_dict) * 13 + (800 << 20))
                         try:
                             cp.get_default_memory_pool().free_all_blocks()
                         except Exception:
@@ -18676,6 +18719,15 @@ def _gpu_probe_queries(
                             fq_sub = flat_q[fq_off : fq_off + 60000]
                             n_q = len(fq_sub)
                             if fq_off > 0:
+                                del best_gpu
+                                if not isinstance(topk_gpu, int):
+                                    del topk_gpu
+                                if not isinstance(rem_slots_gpu, int):
+                                    del rem_slots_gpu
+                                try:
+                                    cp.get_default_memory_pool().free_all_blocks()
+                                except Exception:
+                                    pass
                                 cur_b = np.array(
                                     [(min(255, min(int(cq[1]), results[cq[0]][0] if cq[0] in results else int(cq[1]))) << 56) | 0x00FFFFFFFFFFFFFF for cq in target_queries],
                                     dtype=np.uint64,
@@ -18846,7 +18898,12 @@ def _gpu_probe_queries(
                         if out_tpair_edges is not None or out_hubs is not None:
                             tp_t_list = [int(t) for t in (tpair_targets if tpair_targets is not None else [cq[0] for cq in target_queries]) if 0 < t <= vl][:256]
                             if len(tp_t_list) >= 2 and out_tpair_edges is not None:
-                                tp_pool_extra = [int(v) for v in cp.asnumpy(pool_gpu[cp.where((cost_gpu <= 2) & (pool_gpu >= 2) & (pool_gpu <= 4096))[0][:96]])]
+                                end_4k = int(cp.searchsorted(pool_gpu, cp.uint64(4097)).item())
+                                lo_p4 = pool_gpu[:end_4k]
+                                lo_c4 = cost_gpu[:end_4k]
+                                tp_mask_4 = (lo_c4 <= 2) & (lo_p4 >= 2)
+                                tp_pool_extra = [int(v) for v in cp.asnumpy(lo_p4[cp.where(tp_mask_4)[0][:96]])]
+                                del tp_mask_4, lo_p4, lo_c4
                                 m_cands = sorted(
                                     {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 15, 16, 18, 20, 24, 25, 27, 30, 32, 36, 48, 64}
                                     | {v for v in s0 if 1 <= v <= 1024}
@@ -19171,68 +19228,71 @@ def _gpu_probe_queries(
                                 ch_best_init = np.array([(min(255, max(it[1] + (0 if it[6] or out_topk is None else 4), it[3] + 2)) << 56) | 0x00FFFFFFFFFFFFFF for it in ch_items], dtype=np.uint64)
                                 ch_best_g = cp.asarray(ch_best_init)
                                 ch_rem_g = cp.asarray(np.full(n_ch * 64, np.uint64(0xFFFFFFFFFFFFFFFF), dtype=np.uint64)) if (enable_stage2 and need_next_hop) else 0
-                                _run_probe_pass(ch_qv_g, ch_qt_g, ch_bc_g, n_ch, ch_best_g, 0, ch_rem_g, 1 if (enable_stage2 and need_next_hop) else 0, rad_override=s2_rad)
-                                ch_bh = cp.asnumpy(ch_best_g)
-                                sub_reqs = [
-                                    (int(ch_bh[i_s]), it[2], max(it[1] + (0 if it[6] or out_topk is None else 4), it[3] + 2), [])
-                                    for i_s, it in enumerate(ch_items)
-                                ]
-                                rem_steps_by_val: dict[int, list[list[tuple[str, int, int, int]]]] = defaultdict(list)
-                                for r_tv, r_st in _decode_pk_batch(sub_reqs, ch_fq):
-                                    rem_steps_by_val[r_tv].append(r_st)
-                                solved_tv_rem: set[tuple[int, int, bool]] = set()
-                                for it in ch_items:
-                                    tv_out, gate_c, rem_v, _, pref_edges, tail_suffix, is_tp = it
-                                    r_cands = rem_steps_by_val.get(rem_v)
-                                    if not r_cands:
-                                        continue
-                                    r_st = min(r_cands, key=len)
-                                    full_st: list[tuple[str, int, int, int]] = []
-                                    seen_st = set(s0_set)
-                                    for st in pref_edges + r_st + tail_suffix:
-                                        if st[3] not in seen_st:
-                                            seen_st.add(st[3])
-                                            full_st.append(st)
-                                    avail_chk = set(s0_set)
-                                    ok_seq = True
-                                    for sop, sa, sb, srv in full_st:
-                                        if not is_tp and (sa not in avail_chk or sb not in avail_chk):
-                                            ok_seq = False
-                                            break
-                                        if apply_op(sop, sa, sb, vl) != srv:
-                                            ok_seq = False
-                                            break
-                                        avail_chk.add(srv)
-                                    if not ok_seq:
-                                        continue
-                                    if is_tp:
-                                        if out_tpair_edges is not None:
-                                            out_tpair_edges.extend(full_st)
-                                    elif tv_out in avail_chk:
-                                        solved_tv_rem.add((tv_out, rem_v, False))
-                                        if len(full_st) < gate_c:
-                                            prev_r = results.get(tv_out)
-                                            if prev_r is None or len(full_st) < prev_r[0]:
-                                                results[tv_out] = (len(full_st), full_st)
-                                        if out_topk is not None and len(full_st) < gate_c + 4:
-                                            out_topk.setdefault(tv_out, []).append((len(full_st), full_st))
-                                if enable_stage2 and need_next_hop:
-                                    if any((it[0], it[2], it[6]) not in solved_tv_rem for it in ch_items):
-                                        ch_rem_h = cp.asnumpy(ch_rem_g)
-                                        ch_pmeta_all = [
-                                            (
-                                                it[0], it[1], it[2], it[3], it[4], it[5], it[6], 64, ch_fq,
-                                            )
-                                            for it in ch_items
-                                        ]
-                                        for nit in _extract_shrinking_residuals(ch_rem_h, ch_pmeta_all):
-                                            key_n = (nit[0], nit[2], len(nit[5]))
-                                            if key_n not in seen_hop_rems:
-                                                seen_hop_rems.add(key_n)
-                                                next_hop_items.append(nit)
-                                del ch_qv_g, ch_qt_g, ch_bc_g, ch_best_g
-                                if not isinstance(ch_rem_g, int):
-                                    del ch_rem_g
+                                try:
+                                    _run_probe_pass(ch_qv_g, ch_qt_g, ch_bc_g, n_ch, ch_best_g, 0, ch_rem_g, 1 if (enable_stage2 and need_next_hop) else 0, rad_override=s2_rad)
+                                    ch_bh = cp.asnumpy(ch_best_g)
+                                    sub_reqs = [
+                                        (int(ch_bh[i_s]), it[2], max(it[1] + (0 if it[6] or out_topk is None else 4), it[3] + 2), [])
+                                        for i_s, it in enumerate(ch_items)
+                                    ]
+                                    rem_steps_by_val: dict[int, list[list[tuple[str, int, int, int]]]] = defaultdict(list)
+                                    for r_tv, r_st in _decode_pk_batch(sub_reqs, ch_fq):
+                                        rem_steps_by_val[r_tv].append(r_st)
+                                    solved_tv_rem: set[tuple[int, int, bool]] = set()
+                                    for it in ch_items:
+                                        tv_out, gate_c, rem_v, _, pref_edges, tail_suffix, is_tp = it
+                                        r_cands = rem_steps_by_val.get(rem_v)
+                                        if not r_cands:
+                                            continue
+                                        r_st = min(r_cands, key=len)
+                                        full_st: list[tuple[str, int, int, int]] = []
+                                        seen_st = set(s0_set)
+                                        for st in pref_edges + r_st + tail_suffix:
+                                            if st[3] not in seen_st:
+                                                seen_st.add(st[3])
+                                                full_st.append(st)
+                                        avail_chk = set(s0_set)
+                                        ok_seq = True
+                                        for sop, sa, sb, srv in full_st:
+                                            if not is_tp and (sa not in avail_chk or sb not in avail_chk):
+                                                ok_seq = False
+                                                break
+                                            if apply_op(sop, sa, sb, vl) != srv:
+                                                ok_seq = False
+                                                break
+                                            avail_chk.add(srv)
+                                        if not ok_seq:
+                                            continue
+                                        if is_tp:
+                                            if out_tpair_edges is not None:
+                                                out_tpair_edges.extend(full_st)
+                                        elif tv_out in avail_chk:
+                                            solved_tv_rem.add((tv_out, rem_v, False))
+                                            if len(full_st) < gate_c:
+                                                prev_r = results.get(tv_out)
+                                                if prev_r is None or len(full_st) < prev_r[0]:
+                                                    results[tv_out] = (len(full_st), full_st)
+                                            if out_topk is not None and len(full_st) < gate_c + 4:
+                                                out_topk.setdefault(tv_out, []).append((len(full_st), full_st))
+                                    if enable_stage2 and need_next_hop:
+                                        if any((it[0], it[2], it[6]) not in solved_tv_rem for it in ch_items):
+                                            ch_rem_h = cp.asnumpy(ch_rem_g)
+                                            ch_pmeta_all = [
+                                                (
+                                                    it[0], it[1], it[2], it[3], it[4], it[5], it[6], 64, ch_fq,
+                                                )
+                                                for it in ch_items
+                                            ]
+                                            for nit in _extract_shrinking_residuals(ch_rem_h, ch_pmeta_all):
+                                                key_n = (nit[0], nit[2], len(nit[5]))
+                                                if key_n not in seen_hop_rems:
+                                                    seen_hop_rems.add(key_n)
+                                                    next_hop_items.append(nit)
+                                finally:
+                                    del ch_qv_g, ch_qt_g, ch_bc_g, ch_best_g
+                                    if not isinstance(ch_rem_g, int):
+                                        del ch_rem_g
+                                    ch_qv_g = ch_qt_g = ch_bc_g = ch_best_g = ch_rem_g = None
                             cur_hop_items = next_hop_items
 
                         if out_topk is not None:
@@ -19388,18 +19448,21 @@ def _gpu_probe_queries(
                                 hb_m_cands.extend([int(v) for v in s0 if v > 100_000][:256])
                                 if tpair_targets:
                                     hb_m_cands.extend(sorted(int(t) for t in tpair_targets if 2 <= int(t) <= min(vl, 1 << 32))[:64])
-                                lo_hb_idx = cp.where((cost_gpu <= 4) & (pool_gpu >= 2) & (pool_gpu <= 1_000_000))[0]
+                                end_1m = int(cp.searchsorted(pool_gpu, cp.uint64(1_000_001)).item())
+                                lo_hb_idx = cp.where((cost_gpu[:end_1m] <= 4) & (pool_gpu[:end_1m] >= 2))[0]
                                 if len(lo_hb_idx) > 0:
                                     st_lo_h = max(1, int(len(lo_hb_idx)) // 1800)
-                                    hb_m_cands.extend(int(v) for v in cp.asnumpy(pool_gpu[lo_hb_idx[::st_lo_h][:1800]]))
+                                    hb_m_cands.extend(int(v) for v in cp.asnumpy(pool_gpu[:end_1m][lo_hb_idx[::st_lo_h][:1800]]))
                                 del lo_hb_idx
                                 hi_lim_hb = min(vl, 1 << 32)
                                 if hi_lim_hb > 1_000_000:
-                                    hi_hb_idx = cp.where((cost_gpu <= 5) & (pool_gpu > 1_000_000) & (pool_gpu <= hi_lim_hb))[0]
-                                    if len(hi_hb_idx) > 0:
-                                        st_hi_h = max(1, int(len(hi_hb_idx)) // 1800)
-                                        hb_m_cands.extend(int(v) for v in cp.asnumpy(pool_gpu[hi_hb_idx[::st_hi_h][:1800]]))
-                                    del hi_hb_idx
+                                    end_hi_hb = int(cp.searchsorted(pool_gpu, cp.uint64(hi_lim_hb + 1)).item())
+                                    if end_hi_hb > end_1m:
+                                        hi_hb_idx = cp.where(cost_gpu[end_1m:end_hi_hb] <= 5)[0]
+                                        if len(hi_hb_idx) > 0:
+                                            st_hi_h = max(1, int(len(hi_hb_idx)) // 1800)
+                                            hb_m_cands.extend(int(v) for v in cp.asnumpy(pool_gpu[end_1m:end_hi_hb][hi_hb_idx[::st_hi_h][:1800]]))
+                                        del hi_hb_idx
                                 if len(hb_m_cands) < 512 and n_y > 0:
                                     hb_m_cands.extend(int(v) for v in cp.asnumpy(y_arr[:1024]) if 2 <= int(v) <= hi_lim_hb)
                                 hb_m_uniq = sorted({v for v in hb_m_cands if 2 <= v <= vl})[:3584]
@@ -19603,6 +19666,78 @@ def _gpu_probe_queries(
                                 diag_warn("cuda_h_back", f"H_back probe failed on GPU {dev_id}", exc_hb)
                             finally:
                                 hb_t_g = hb_mv_g = hb_mc_g = ht_bk_g = ht_bs_g = b_vals_g = b_meta_g = b_cnt_g = meet_best_g = meet_slice = None
+
+                        if round2_expand_fn is not None and n_pool >= 16:
+                            try:
+                                r2_plan = round2_expand_fn(results, out_topk, out_hubs, out_tpair_edges)
+                                if r2_plan:
+                                    r2_hubs, r2_rem_q, r2_rad = r2_plan
+                                    if r2_hubs:
+                                        r2_arr_np = np.array([int(v) for v in r2_hubs if 1 < int(v) <= vl], dtype=np.uint64)
+                                        if len(r2_arr_np) > 0:
+                                            r2_pos_g = cp.clip(cp.searchsorted(pool_gpu, cp.asarray(r2_arr_np)), 0, n_pool - 1)
+                                            r2_fv_h = cp.asnumpy(pool_gpu[r2_pos_g])
+                                            r2_in_pool = [int(v) for v, fv in zip(r2_arr_np, r2_fv_h) if int(fv) == int(v)]
+                                            del r2_pos_g
+                                            if r2_in_pool:
+                                                r2_add_g = cp.asarray(np.array(r2_in_pool, dtype=np.uint64))
+                                                r2_c_g = cp.clip(cost_gpu[cp.searchsorted(pool_gpu, r2_add_g)], 0, int(tag_mask)).astype(cp.uint64)
+                                                yc_u = cp.clip(yc_arr, 0, int(tag_mask)).astype(cp.uint64)
+                                                yp_cat = cp.sort(cp.concatenate([(y_arr << sh_u) | yc_u, (r2_add_g << sh_u) | r2_c_g]))
+                                                del r2_add_g, r2_c_g, yc_u
+                                                ys2 = yp_cat >> sh_u
+                                                yc2 = (yp_cat & cp.uint64(tag_mask)).astype(cp.uint8)
+                                                del yp_cat
+                                                ym2 = cp.empty(len(ys2), dtype=cp.bool_)
+                                                ym2[0] = True
+                                                ym2[1:] = ys2[1:] != ys2[:-1]
+                                                y_arr = cp.ascontiguousarray(ys2[ym2])
+                                                yc_arr = cp.ascontiguousarray(yc2[ym2])
+                                                del ys2, yc2, ym2
+                                                n_y = int(len(y_arr))
+                                    flat_q2: list[tuple[int, int, int, int, int]] = []
+                                    for ti2, (_, _, qlist2) in enumerate(r2_rem_q):
+                                        for qv2, bc2, bop2, bn2 in qlist2:
+                                            if 0 < qv2 <= vl:
+                                                flat_q2.append((qv2, ti2, bc2, bop2, bn2))
+                                    if flat_q2:
+                                        n_q2_tot = len(flat_q2)
+                                        n_r2_t = len(r2_rem_q)
+                                        for fq2_off in range(0, n_q2_tot, 60000):
+                                            fq2_sub = flat_q2[fq2_off : fq2_off + 60000]
+                                            nq2 = len(fq2_sub)
+                                            best2_init = np.array([(min(255, int(cq[1])) << 56) | 0x00FFFFFFFFFFFFFF for cq in r2_rem_q], dtype=np.uint64)
+                                            best2_g = cp.asarray(best2_init)
+                                            topk2_g = cp.asarray(np.full(n_r2_t * 32, sentinel_fill, dtype=np.uint64)) if out_topk is not None else 0
+                                            q2_v_g = cp.asarray(np.array([x[0] for x in fq2_sub], dtype=np.uint64))
+                                            q2_t_g = cp.asarray(np.array([x[1] for x in fq2_sub], dtype=np.uint32))
+                                            q2_b_g = cp.asarray(np.array([x[2] for x in fq2_sub], dtype=np.uint8))
+                                            try:
+                                                _run_probe_pass(q2_v_g, q2_t_g, q2_b_g, nq2, best2_g, topk2_g, 0, 0, rad_override=int(r2_rad))
+                                                b2_h = cp.asnumpy(best2_g)
+                                                r2_pks = [(int(b2_h[ti2]), r2_rem_q[ti2][0], int(r2_rem_q[ti2][1]), []) for ti2 in range(n_r2_t)]
+                                                for tv_r2, st_r2 in _decode_pk_batch(r2_pks, fq2_sub):
+                                                    prev_r2 = results.get(tv_r2)
+                                                    if prev_r2 is None or len(st_r2) < prev_r2[0]:
+                                                        results[tv_r2] = (len(st_r2), st_r2)
+                                                    if out_tpair_edges is not None:
+                                                        out_tpair_edges.extend(st_r2)
+                                                if out_topk is not None:
+                                                    tk2_h = cp.asnumpy(topk2_g)
+                                                    tk2_list = []
+                                                    for ti2, (tv_k2, cap_k2, _) in enumerate(r2_rem_q):
+                                                        gate_k2 = min(98, cap_k2 + 4)
+                                                        bo2 = ti2 * 32
+                                                        for sl2 in range(32):
+                                                            tk2_list.append((int(tk2_h[bo2 + sl2]), tv_k2, gate_k2, []))
+                                                    for tv_r2, st_r2 in _decode_pk_batch(tk2_list, fq2_sub):
+                                                        out_topk.setdefault(tv_r2, []).append((len(st_r2), st_r2))
+                                            finally:
+                                                del q2_v_g, q2_t_g, q2_b_g, best2_g
+                                                if not isinstance(topk2_g, int):
+                                                    del topk2_g
+                            except Exception as exc_r2:
+                                diag_warn("gpu_disc_r2_resident", f"Resident Round-2 pass failed on GPU {dev_id}", exc_r2)
 
                         _record_gpu_peak_stats(dev_id, n_dict, n_y, cp)
                         return results
@@ -20929,56 +21064,74 @@ def gpu_discover_puzzle_edges(
     topk_hits: dict[int, list[tuple[int, list[tuple[str, int, int, int]]]]] = {}
     tpair_edges: list[tuple[str, int, int, int]] = []
     res_hubs: list[int] = []
-    gpu_hits = _gpu_probe_queries(
-        basis_sorted, queries, vl, max_s2=max_s2, max_y=use_y, max_base=max_anchors, off_rad=use_rad,
-        dev_override=dev_override, out_topk=topk_hits, out_tpair_edges=tpair_edges, out_hubs=res_hubs,
-        tpair_targets=targets, enable_stage2=True, residual_hops=3,
-    )
 
-    # Round-2 Iterative GPU Hub Deepening: inject Round-1 solved/shared intermediates + GPU resonance hubs
-    if max_s2 >= 160_000_000 and len(targets) >= 2:
+    def _build_r2_plan(cur_hits, cur_topk, cur_hubs):
         r1_freq: dict[int, int] = defaultdict(int)
-        for hv in res_hubs[:96]:
+        for hv in (cur_hubs or ())[:96]:
             if 16 <= hv <= vl and hv not in seeds_set:
                 r1_freq[hv] += 4
-        for tv_h, (_, steps_h) in gpu_hits.items():
+        for tv_h, (_, steps_h) in (cur_hits or {}).items():
             if 100 <= tv_h <= vl and tv_h not in seeds_set:
                 r1_freq[tv_h] += 2
             for _, _, _, rv_h in steps_h:
                 if 100 <= rv_h <= vl and rv_h not in seeds_set:
                     r1_freq[rv_h] += 1
-        for tv_h, recs_h in topk_hits.items():
+        for tv_h, recs_h in (cur_topk or {}).items():
             for _, steps_h in recs_h[:8]:
                 for _, _, _, rv_h in steps_h:
                     if 100 <= rv_h <= vl and rv_h not in seeds_set:
                         r1_freq[rv_h] += 1
-        r1_new_hubs = [
+        r1_new = [
             v for v, _ in sorted(r1_freq.items(), key=lambda kv: (-kv[1], kv[0]))
             if v not in anchor_vals
         ][:64]
-        if r1_new_hubs:
+        if not r1_new:
+            return None
+        basis_r2 = sorted(set(basis_sorted) | set(r1_new))[: max_anchors + 64]
+        small_d2 = [bn for bn in basis_r2 if 2 <= bn <= 128][:32]
+        rem_q2: list[tuple[int, int, list[tuple[int, int, int, int]]]] = []
+        for tv, cap_c in cone_targets:
+            prev_h = (cur_hits or {}).get(tv)
+            if prev_h is None or prev_h[0] > 5:
+                eff_cap = cap_c if prev_h is None else min(cap_c, prev_h[0])
+                rem_q2.append((tv, eff_cap, _build_target_query_list(tv, basis_r2, small_d2, vl, neighbor_rad=32)))
+        if not rem_q2:
+            return None
+        return r1_new, rem_q2, min(48, use_rad * 2)
+
+    r2_resident_ran = [False]
+
+    def _r2_resident_cb(cur_hits, cur_topk, cur_hubs, _cur_tp):
+        r2_resident_ran[0] = True
+        return _build_r2_plan(cur_hits, cur_topk, cur_hubs)
+
+    want_r2 = bool(max_s2 >= 160_000_000 and len(targets) >= 2)
+    gpu_hits = _gpu_probe_queries(
+        basis_sorted, queries, vl, max_s2=max_s2, max_y=use_y, max_base=max_anchors, off_rad=use_rad,
+        dev_override=dev_override, out_topk=topk_hits, out_tpair_edges=tpair_edges, out_hubs=res_hubs,
+        tpair_targets=targets, enable_stage2=True, residual_hops=3,
+        round2_expand_fn=(_r2_resident_cb if want_r2 else None),
+    )
+
+    # Round-2 Iterative GPU Hub Deepening fallback ONLY if resident VRAM hook didn't execute
+    if want_r2 and not r2_resident_ran[0]:
+        r2_fb = _build_r2_plan(gpu_hits, topk_hits, res_hubs)
+        if r2_fb is not None:
+            r1_new_hubs, rem_q, r2_rad = r2_fb
             basis_r2 = sorted(set(basis_sorted) | set(r1_new_hubs))[: max_anchors + 64]
-            small_d2 = [bn for bn in basis_r2 if 2 <= bn <= 128][:32]
-            rem_q: list[tuple[int, int, list[tuple[int, int, int, int]]]] = []
-            for tv, cap_c in cone_targets:
-                prev_h = gpu_hits.get(tv)
-                if prev_h is None or prev_h[0] > 5:
-                    eff_cap = cap_c if prev_h is None else min(cap_c, prev_h[0])
-                    rem_q.append((tv, eff_cap, _build_target_query_list(tv, basis_r2, small_d2, vl, neighbor_rad=32)))
-            if rem_q:
-                topk_r2: dict[int, list[tuple[int, list[tuple[str, int, int, int]]]]] = {}
-                tpair_r2: list[tuple[str, int, int, int]] = []
-                hits_r2 = _gpu_probe_queries(
-                    basis_r2, rem_q, vl, max_s2=max_s2, max_y=use_y, max_base=len(basis_r2), off_rad=min(48, use_rad * 2),
-                    dev_override=dev_override, out_topk=topk_r2, out_tpair_edges=tpair_r2, tpair_targets=targets, enable_stage2=True, residual_hops=4,
-                )
-                for tv_k, val_r2 in hits_r2.items():
-                    prev_h = gpu_hits.get(tv_k)
-                    if prev_h is None or val_r2[0] < prev_h[0]:
-                        gpu_hits[tv_k] = val_r2
-                for tv_k, recs_r2 in topk_r2.items():
-                    topk_hits.setdefault(tv_k, []).extend(recs_r2)
-                tpair_edges.extend(tpair_r2)
+            topk_r2: dict[int, list[tuple[int, list[tuple[str, int, int, int]]]]] = {}
+            tpair_r2: list[tuple[str, int, int, int]] = []
+            hits_r2 = _gpu_probe_queries(
+                basis_r2, rem_q, vl, max_s2=max_s2, max_y=use_y, max_base=len(basis_r2), off_rad=r2_rad,
+                dev_override=dev_override, out_topk=topk_r2, out_tpair_edges=tpair_r2, tpair_targets=targets, enable_stage2=True, residual_hops=4,
+            )
+            for tv_k, val_r2 in hits_r2.items():
+                prev_h = gpu_hits.get(tv_k)
+                if prev_h is None or val_r2[0] < prev_h[0]:
+                    gpu_hits[tv_k] = val_r2
+            for tv_k, recs_r2 in topk_r2.items():
+                topk_hits.setdefault(tv_k, []).extend(recs_r2)
+            tpair_edges.extend(tpair_r2)
 
     out_edges: set[tuple[str, int, int, int]] = set()
     for rv, (op, a, b) in s0_defs.items():
@@ -21288,6 +21441,11 @@ def init_persistent_gpu_lattice(
                     return {"ready": True, "dev_id": dev_id, "n_dict": n_dict}
         except Exception as exc_lat:
             diag_warn("gpu_persistent_lattice", "Failed init persistent GPU lattice", exc_lat)
+            try:
+                import cupy as cp_clean  # type: ignore
+                cp_clean.get_default_memory_pool().free_all_blocks()
+            except Exception:
+                pass
             return {"ready": False, "reason": repr(exc_lat)}
 
 
@@ -21304,7 +21462,7 @@ def probe_persistent_gpu1_lattice(
     Prepends `1 = s0 / s0` when `1 not in seeds` and validates every step against `vl`.
     """
     if _GPU_RPC_CLIENT is not None and not _GPU_SERVER_LOCAL:
-        _tgt_lat = None if _GPU_RPC_CLIENT[4] is not None else max(0, int(_GPU_RPC_CLIENT[3]) - 1)
+        _tgt_lat = max(0, int(_GPU_RPC_CLIENT[3]) - 1)
         res_rpc, st_map = _gpu_rpc_call(
             "probe_lat",
             {"targets": list(targets), "seeds": list(seeds), "vl": int(vl)},
@@ -23443,6 +23601,7 @@ def _gpu_rpc_probe_queries(
     residual_hops: int = 3,
     require_nvrtc: bool = False,
     base_costs: Optional[dict[int, int]] = None,
+    round2_expand_fn=None,
 ) -> dict[int, tuple[int, list[tuple[str, int, int, int]]]]:
     if _GPU_RPC_CLIENT is None:
         return {}
@@ -23648,7 +23807,7 @@ def start_gpu_servers(
     for d_id in range(n_g):
         p = mp_ctx.Process(
             target=_gpu_server_loop,
-            args=(d_id, req_qs[d_id], reply_map, init_q, int(lat_max_nodes), True, busy_arr),
+            args=(d_id, req_qs[d_id], reply_map, init_q, int(lat_max_nodes), (d_id == n_g - 1), busy_arr),
             name=f"santa-gpu-server-{d_id}",
         )
         p.start()
@@ -23751,7 +23910,12 @@ def _get_egglog_arith():
         yield rewrite(a * b).to(b * a)
         yield rewrite((a + b) + c).to(a + (b + c))
         yield rewrite((a * b) * c).to(a * (b * c))
+        yield rewrite((a - b) - c).to(a - (b + c))
+        yield rewrite(a - (b + c)).to((a - b) - c)
+        yield rewrite(a - (b - c)).to((a + c) - b)
+        yield rewrite((a / b) / c).to(a / (b * c))
         yield rewrite(a * (b + c)).to(a * b + a * c)
+        yield rewrite(a * (b - c)).to(a * b - a * c)
         yield rewrite(a * b + a * c).to(a * (b + c))
         yield rewrite(a * b - a * c).to(a * (b - c))
         yield rewrite((a + b) - b).to(a)
@@ -26153,6 +26317,7 @@ def _solve_hypergraph_milp(
     time_limit: float = 1.0,
     mip_rel_gap: float = 0.005,
     max_cut_iters: int = 8,
+    skip_cpsat: bool = False,
 ) -> Optional[dict[int, tuple[str, int, int]]]:
     """
     Exact directed hypergraph extraction over `edge_set` relative to `free_set`.
@@ -26160,6 +26325,7 @@ def _solve_hypergraph_milp(
     constraints directly (no lazy cycle-cut overhead), keeping SciPy HiGHS only
     when OR-Tools is unavailable in non-strict mode.
     """
+    t_hm0 = time.monotonic()
     filt_edges = sorted(e for e in edge_set if e[3] not in free_set)
     if not filt_edges:
         return None
@@ -26168,129 +26334,135 @@ def _solve_hypergraph_milp(
         return {}
 
     # Primary: Warm-Started Multi-Worker OR-Tools CP-SAT
-    try:
-        from ortools.sat.python import cp_model  # type: ignore
+    if not skip_cpsat:
+        try:
+            from ortools.sat.python import cp_model  # type: ignore
 
-        reachable = set(free_set)
-        ch = True
-        while ch:
-            ch = False
-            for _, a, b, rv in filt_edges:
-                if rv not in reachable and a in reachable and b in reachable:
-                    reachable.add(rv)
-                    ch = True
-        cp_edges = [
-            e for e in filt_edges
-            if e[0] in ("+", "-", "*", "/") and e[1] in reachable and e[2] in reachable and e[3] in reachable
-        ]
-        if not all(t in reachable for t in req):
-            return None
-        non_free = sorted({e[3] for e in cp_edges} | set(req))
-        if not non_free:
-            return {}
-        v2i = {v: i for i, v in enumerate(non_free)}
-        nv = len(non_free)
-        m = cp_model.CpModel()
-        use_v = [m.NewBoolVar(f"v{i}") for i in range(nv)]
-        rank = [m.NewIntVar(0, nv, f"r{i}") for i in range(nv)]
-        ine: list[list[int]] = [[] for _ in range(nv)]
-        use_e = [m.NewBoolVar(f"e{ei}") for ei in range(len(cp_edges))]
+            reachable = set(free_set)
+            ch = True
+            while ch:
+                ch = False
+                for _, a, b, rv in filt_edges:
+                    if rv not in reachable and a in reachable and b in reachable:
+                        reachable.add(rv)
+                        ch = True
+            cp_edges = [
+                e for e in filt_edges
+                if e[0] in ("+", "-", "*", "/") and e[1] in reachable and e[2] in reachable and e[3] in reachable
+            ]
+            if not all(t in reachable for t in req):
+                return None
+            non_free = sorted({e[3] for e in cp_edges} | set(req))
+            if not non_free:
+                return {}
+            v2i = {v: i for i, v in enumerate(non_free)}
+            nv = len(non_free)
+            m = cp_model.CpModel()
+            use_v = [m.NewBoolVar(f"v{i}") for i in range(nv)]
+            rank = [m.NewIntVar(0, nv, f"r{i}") for i in range(nv)]
+            ine: list[list[int]] = [[] for _ in range(nv)]
+            use_e = [m.NewBoolVar(f"e{ei}") for ei in range(len(cp_edges))]
 
-        base_edges_n: set[tuple[str, int, int, int]] = set()
-        topo_r: dict[int, int] = {s: 0 for s in free_set}
-        if base_defs:
-            base_edges_n = {
-                (op, min(a, b) if op in ("+", "*") else a, max(a, b) if op in ("+", "*") else b, rv)
-                for rv, (op, a, b) in base_defs.items()
-            }
-            rem_t = {k: v for k, v in base_defs.items() if k not in free_set}
-            while rem_t:
-                prog = False
-                for rv, (_, a, b) in list(rem_t.items()):
-                    if a in topo_r and b in topo_r:
-                        topo_r[rv] = 1 + max(topo_r[a], topo_r[b])
-                        del rem_t[rv]
-                        prog = True
-                if not prog:
-                    break
-
-        for ei, (op, a, b, rv) in enumerate(cp_edges):
-            ri = v2i[rv]
-            ine[ri].append(ei)
-            if a not in free_set:
-                ai = v2i[a]
-                m.AddImplication(use_e[ei], use_v[ai])
-                m.Add(rank[ri] >= rank[ai] + 1).OnlyEnforceIf(use_e[ei])
-            if b not in free_set and b != a:
-                bi = v2i[b]
-                m.AddImplication(use_e[ei], use_v[bi])
-                m.Add(rank[ri] >= rank[bi] + 1).OnlyEnforceIf(use_e[ei])
-            if base_edges_n:
-                en = (op, min(a, b) if op in ("+", "*") else a, max(a, b) if op in ("+", "*") else b, rv)
-                m.AddHint(use_e[ei], 1 if (en in base_edges_n or (op, a, b, rv) in base_edges_n) else 0)
-
-        for i, v in enumerate(non_free):
-            if not ine[i]:
-                m.Add(use_v[i] == 0)
-            else:
-                m.Add(sum(use_e[ei] for ei in ine[i]) == use_v[i])
+            base_edges_n: set[tuple[str, int, int, int]] = set()
+            topo_r: dict[int, int] = {s: 0 for s in free_set}
             if base_defs:
-                m.AddHint(use_v[i], 1 if v in base_defs else 0)
-                if v in topo_r:
-                    m.AddHint(rank[i], topo_r[v])
+                base_edges_n = {
+                    (op, min(a, b) if op in ("+", "*") else a, max(a, b) if op in ("+", "*") else b, rv)
+                    for rv, (op, a, b) in base_defs.items()
+                }
+                rem_t = {k: v for k, v in base_defs.items() if k not in free_set}
+                while rem_t:
+                    prog = False
+                    for rv, (_, a, b) in list(rem_t.items()):
+                        if a in topo_r and b in topo_r:
+                            topo_r[rv] = 1 + max(topo_r[a], topo_r[b])
+                            del rem_t[rv]
+                            prog = True
+                    if not prog:
+                        break
 
-        for t in req:
-            m.Add(use_v[v2i[t]] == 1)
-        if base_defs and all(t in base_defs or t in free_set for t in req):
-            m.Add(sum(use_v) <= len(base_defs))
-        m.Minimize(sum(use_v))
-
-        sv = cp_model.CpSolver()
-        sv.parameters.max_time_in_seconds = max(0.1, float(time_limit))
-        env_w = os.environ.get("SANTA_CPSAT_WORKERS")
-        nw = cpsat_workers if cpsat_workers is not None else (
-            int(env_w) if env_w and env_w.isdigit() else (1 if len(cp_edges) <= 800 else min(4, max(2, os.cpu_count() or 4)))
-        )
-        sv.parameters.num_search_workers = max(1, int(nw))
-        status = sv.Solve(m)
-        if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-            chosen: dict[int, tuple[str, int, int]] = {}
             for ei, (op, a, b, rv) in enumerate(cp_edges):
-                if sv.BooleanValue(use_e[ei]):
-                    chosen[rv] = (op, a, b)
-            keep: dict[int, tuple[str, int, int]] = {}
-            stk = list(req)
-            vis = set(free_set)
-            ok = True
-            while stk:
-                u = stk.pop()
-                if u in vis:
-                    continue
-                if u not in chosen:
-                    ok = False
-                    break
-                vis.add(u)
-                keep[u] = chosen[u]
-                _, pa, pb = chosen[u]
-                if pa not in vis:
-                    stk.append(pa)
-                if pb not in vis:
-                    stk.append(pb)
-            if ok and len(keep) < cur_sub_len:
-                return keep
-            return None
-        if status in (cp_model.INFEASIBLE,):
-            return None
-    except ImportError as exc_cp:
-        diag_warn(
-            "dag_cpsat",
-            "ortools unavailable; install ortools for fast exact hypergraph extraction",
-            exc_cp,
-            fatal_in_strict=True,
-        )
-    except Exception as exc_cp2:
-        diag_warn("dag_cpsat", "CP-SAT hypergraph solve failed; trying SciPy HiGHS backup", exc_cp2)
+                ri = v2i[rv]
+                ine[ri].append(ei)
+                if a not in free_set:
+                    ai = v2i[a]
+                    m.AddImplication(use_e[ei], use_v[ai])
+                    m.Add(rank[ri] >= rank[ai] + 1).OnlyEnforceIf(use_e[ei])
+                if b not in free_set and b != a:
+                    bi = v2i[b]
+                    m.AddImplication(use_e[ei], use_v[bi])
+                    m.Add(rank[ri] >= rank[bi] + 1).OnlyEnforceIf(use_e[ei])
+                if base_edges_n:
+                    en = (op, min(a, b) if op in ("+", "*") else a, max(a, b) if op in ("+", "*") else b, rv)
+                    m.AddHint(use_e[ei], 1 if (en in base_edges_n or (op, a, b, rv) in base_edges_n) else 0)
 
+            for i, v in enumerate(non_free):
+                if not ine[i]:
+                    m.Add(use_v[i] == 0)
+                else:
+                    m.Add(sum(use_e[ei] for ei in ine[i]) == use_v[i])
+                if base_defs:
+                    m.AddHint(use_v[i], 1 if v in base_defs else 0)
+                    if v in topo_r:
+                        m.AddHint(rank[i], topo_r[v])
+
+            for t in req:
+                m.Add(use_v[v2i[t]] == 1)
+            if base_defs and all(t in base_defs or t in free_set for t in req):
+                m.Add(sum(use_v) <= len(base_defs))
+            m.Minimize(sum(use_v))
+
+            rem_cp_m = float(time_limit) - (time.monotonic() - t_hm0)
+            if rem_cp_m > 0.02:
+                sv = cp_model.CpSolver()
+                sv.parameters.max_time_in_seconds = max(0.05, rem_cp_m)
+                env_w = os.environ.get("SANTA_CPSAT_WORKERS")
+                nw = cpsat_workers if cpsat_workers is not None else (
+                    int(env_w) if env_w and env_w.isdigit() else (1 if len(cp_edges) <= 800 else min(4, max(2, os.cpu_count() or 4)))
+                )
+                sv.parameters.num_search_workers = max(1, int(nw))
+                status = sv.Solve(m)
+                if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                    chosen: dict[int, tuple[str, int, int]] = {}
+                    for ei, (op, a, b, rv) in enumerate(cp_edges):
+                        if sv.BooleanValue(use_e[ei]):
+                            chosen[rv] = (op, a, b)
+                    keep: dict[int, tuple[str, int, int]] = {}
+                    stk = list(req)
+                    vis = set(free_set)
+                    ok = True
+                    while stk:
+                        u = stk.pop()
+                        if u in vis:
+                            continue
+                        if u not in chosen:
+                            ok = False
+                            break
+                        vis.add(u)
+                        keep[u] = chosen[u]
+                        _, pa, pb = chosen[u]
+                        if pa not in vis:
+                            stk.append(pa)
+                        if pb not in vis:
+                            stk.append(pb)
+                    if ok and len(keep) < cur_sub_len:
+                        return keep
+                    if status == cp_model.OPTIMAL:
+                        return None
+                if status in (cp_model.INFEASIBLE,):
+                    return None
+        except ImportError as exc_cp:
+            diag_warn(
+                "dag_cpsat",
+                "ortools unavailable; install ortools for fast exact hypergraph extraction",
+                exc_cp,
+                fatal_in_strict=True,
+            )
+        except Exception as exc_cp2:
+            diag_warn("dag_cpsat", "CP-SAT hypergraph solve failed; trying SciPy HiGHS backup", exc_cp2)
+
+    if (float(time_limit) - (time.monotonic() - t_hm0)) <= 0.05:
+        return None
     try:
         import numpy as np
         from scipy.optimize import milp, LinearConstraint, Bounds
@@ -26299,7 +26471,7 @@ def _solve_hypergraph_milp(
         return None
 
     banned_cycles: list[list[int]] = []
-    t0 = time.monotonic()
+    t0 = t_hm0
     for _ in range(max_cut_iters):
         rem_t = time_limit - (time.monotonic() - t0)
         if rem_t <= 0.02:
@@ -29625,8 +29797,13 @@ def _solve_recombine_cpsat(
     edge_penalties: Optional[dict[tuple[str, int, int, int], int]] = None,
     num_workers: Optional[int] = None,
     time_limit: float = 2.0,
+    out_status: Optional[list[str]] = None,
 ) -> Optional[dict[int, tuple[str, int, int]]]:
     """Exact acyclic hypergraph cover via Warm-Started Multi-Worker OR-Tools CP-SAT."""
+    def _set_st(tag: str) -> None:
+        if out_status is not None:
+            out_status[:] = [tag]
+
     try:
         from ortools.sat.python import cp_model  # type: ignore
     except ImportError as exc:
@@ -29636,7 +29813,9 @@ def _solve_recombine_cpsat(
             exc,
             fatal_in_strict=True,
         )
+        _set_st("unavailable")
         return None
+    t_cp0 = time.monotonic()
 
     filt_edges = [e for e in edges if e[3] not in free_set]
     if not filt_edges:
@@ -29737,15 +29916,32 @@ def _solve_recombine_cpsat(
             model.Minimize(sum(use_v))
     else:
         model.Minimize(sum(use_v))
+    rem_cp = float(time_limit) - (time.monotonic() - t_cp0)
+    if rem_cp <= 0.02:
+        _set_st("timeout")
+        return None
     solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = max(0.1, float(time_limit))
+    solver.parameters.max_time_in_seconds = max(0.05, rem_cp)
     if num_workers is None:
         env_w = os.environ.get("SANTA_CPSAT_WORKERS")
-        nw = int(env_w) if env_w and env_w.isdigit() else min(4, max(2, os.cpu_count() or 4))
+        if env_w and env_w.isdigit():
+            nw = int(env_w)
+        elif len(filt_edges) <= 1200 or rem_cp < 0.65:
+            nw = 1
+        else:
+            nw = min(4, max(2, os.cpu_count() or 4))
     else:
-        nw = max(1, int(num_workers))
+        nw = 1 if (len(filt_edges) <= 1200 and rem_cp < 0.55) or rem_cp < 0.35 else max(1, int(num_workers))
     solver.parameters.num_search_workers = nw
     status = solver.Solve(model)
+    if status == cp_model.OPTIMAL:
+        _set_st("optimal")
+    elif status == cp_model.FEASIBLE:
+        _set_st("feasible")
+    elif status == cp_model.INFEASIBLE:
+        _set_st("infeasible")
+    else:
+        _set_st("timeout")
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         diag_info("recombiner_cpsat", f"CP-SAT status={status} (edges={len(filt_edges)}, nw={nw})")
         return None
@@ -29869,25 +30065,49 @@ def _inject_global_closure_edges(
     ss = set(puzzle.seeds)
     vals = sorted(ss | {e[3] for e in edge_set})
     vset = set(vals)
-    if len(vals) > 1500:
-        step_v = max(1, len(vals) // 650)
-        vals_ap = sorted((ss | set(targets) | set(ref_defs.keys()) | set(vals[::step_v])) & vset)[:950]
+    ref_set = ss | set(targets) | set(ref_defs.keys())
+    if len(vals) > 260:
+        small_hi = sorted(v for v in vals if v <= 4096)[:100]
+        rem_ap = max(1, 280 - min(200, len(ref_set) + len(small_hi)))
+        step_v = max(1, len(vals) // rem_ap)
+        vals_ap = sorted(((ref_set | set(small_hi) | set(vals[::step_v])) & vset))[:280]
     else:
         vals_ap = vals
 
-    # 1. Rank-free All-Pairs V op V -> V closure
-    for i, x in enumerate(vals_ap):
-        for y in vals_ap[i:]:
+    # 1. Rank-free All-Pairs V op V -> V closure (bounded so noisy pools cannot bloat CP-SAT)
+    ap_added = 0
+    ap_budget = 1600
+    vals_prio = [x for x in vals_ap if x in ref_set] + [x for x in vals_ap if x not in ref_set]
+    for i, x in enumerate(vals_prio):
+        if ap_added >= ap_budget:
+            break
+        for y in vals_prio[i:]:
             s = x + y
             if s <= vl and s in vset:
-                edge_set.add(("+", x, y, s))
+                e_p = ("+", min(x, y), max(x, y), s)
+                if e_p not in edge_set:
+                    edge_set.add(e_p)
+                    ap_added += 1
             p = x * y
             if p <= vl and p in vset:
-                edge_set.add(("*", x, y, p))
-            if y > x and (y - x) in vset:
-                edge_set.add(("-", y, x, y - x))
-            if x > 1 and y % x == 0 and (y // x) in vset:
-                edge_set.add(("/", y, x, y // x))
+                e_m = ("*", min(x, y), max(x, y), p)
+                if e_m not in edge_set:
+                    edge_set.add(e_m)
+                    ap_added += 1
+            if x != y:
+                hi, lo = (x, y) if x > y else (y, x)
+                if (hi - lo) in vset:
+                    e_sub = ("-", hi, lo, hi - lo)
+                    if e_sub not in edge_set:
+                        edge_set.add(e_sub)
+                        ap_added += 1
+                if lo > 1 and hi % lo == 0 and (hi // lo) in vset:
+                    e_div = ("/", hi, lo, hi // lo)
+                    if e_div not in edge_set:
+                        edge_set.add(e_div)
+                        ap_added += 1
+            if ap_added >= ap_budget:
+                break
 
     # 2. Distributive sibling factoring & associative reassociation
     for z, (op_z, uz, vz) in ref_defs.items():
@@ -30025,17 +30245,30 @@ def _solve_hypergraph_cover(
     time_limit: float = 1.5,
 ) -> Optional[dict[int, tuple[str, int, int]]]:
     """Solve exact minimum acyclic DAG cover via Warm-Started Multi-Worker OR-Tools CP-SAT."""
+    t_cov0 = time.monotonic()
+    st_box: list[str] = []
     sol = _solve_recombine_cpsat(
         targets, seeds_set, sorted(edges), cur_best_len,
         base_defs=base_defs, edge_penalties=edge_penalties,
         num_workers=cpsat_workers, time_limit=time_limit,
+        out_status=st_box,
     )
     if sol is not None:
         return sol
+    cp_st = st_box[0] if st_box else "unknown"
+    if cp_st in ("optimal", "infeasible"):
+        return None
+    rem_cov = float(time_limit) - (time.monotonic() - t_cov0)
+    if cp_st in ("timeout", "feasible") and rem_cov < 0.35:
+        return None
     try:
 # [bundled]         from src.solvers.dag_synthesizer import _solve_hypergraph_milp
-        diag_warn("recombiner", "CP-SAT returned None; invoking bounded HiGHS backup")
-        return _solve_hypergraph_milp(targets, seeds_set, edges, cur_best_len, time_limit=time_limit)
+        diag_warn("recombiner", f"CP-SAT returned None (status={cp_st}); invoking bounded HiGHS backup")
+        return _solve_hypergraph_milp(
+            targets, seeds_set, edges, cur_best_len,
+            time_limit=max(0.10, rem_cov),
+            skip_cpsat=(cp_st in ("timeout", "feasible")),
+        )
     except Exception as exc:
         diag_warn("recombiner", "hypergraph cover solver failed", exc, fatal_in_strict=isinstance(exc, ImportError))
         return None
@@ -30214,12 +30447,17 @@ def recombine_variants(
                 if rv not in orig_order:
                     orig_order[rv] = step_i
 
-        # Build edge register-span penalties so equal-size DAG ties favor zero-spill locality
+        # Build edge register-span penalties so equal-size DAG ties favor zero-spill locality,
+        # without adding hundreds of weak penalty terms that slow CP-SAT cardinality bounds.
         edge_pen_map: dict[tuple[str, int, int, int], int] = {}
+        high_span_cands: list[tuple[int, tuple[str, int, int, int]]] = []
+        spill_risk = len(best_defs) >= max(24, puzzle.registers - len(seeds_set) - 8) or len(best_prog) > len(best_defs)
         for e_p in clean_edges:
             en_p = _norm_edge(*e_p)
             if e_p in base_edges or en_p in base_edges:
                 edge_pen_map[en_p] = 0
+                continue
+            if not spill_risk:
                 continue
             oa = orig_order.get(e_p[1], -99)
             ob = orig_order.get(e_p[2], -99)
@@ -30230,13 +30468,20 @@ def recombine_variants(
                 sa = 0 if (e_p[1] in seeds_set or oa < 0) else abs(orv - oa)
                 sb = 0 if (e_p[2] in seeds_set or ob < 0) else abs(orv - ob)
                 sp_d = max(sa, sb)
-            edge_pen_map[en_p] = 2 if sp_d >= 38 else (1 if sp_d >= 20 else 0)
+            if sp_d >= 38:
+                high_span_cands.append((sp_d, en_p))
+        if high_span_cands:
+            high_span_cands.sort(key=lambda it: -it[0])
+            for sp_d, en_p in high_span_cands[:32]:
+                edge_pen_map[en_p] = 2 if sp_d >= 52 else 1
 
         improved_pass = False
         banned: set[tuple[str, int, int, int]] = set()
         for span_lim in (None, 55, 30):
             rem_s = time_limit - (time.monotonic() - t0)
             if span_lim is not None and rem_s < 0.35:
+                break
+            if pass_idx > 0 and span_lim is None and rem_s < 0.12:
                 break
             pool_e = (
                 clean_edges if span_lim is None
@@ -30245,14 +30490,19 @@ def recombine_variants(
             pool_reach = _reach_prune(pool_e, seeds_set, targets)
             if not pool_reach:
                 continue
+            cov_lim = min(0.95, max(0.35 if (pass_idx == 0 and span_lim is None) else 0.10, rem_s))
             sol_defs = _solve_hypergraph_cover(
                 targets, seeds_set, pool_reach, cur_best_len,
                 base_defs=best_defs,
                 edge_penalties=edge_pen_map,
                 cpsat_workers=cpsat_workers,
-                time_limit=min(0.95, max(0.20, time_limit - (time.monotonic() - t0))),
+                time_limit=cov_lim,
             )
-            if sol_defs is None or len(sol_defs) >= cur_best_len:
+            if sol_defs is None:
+                continue
+            if len(sol_defs) >= cur_best_len:
+                if span_lim is None and len(best_prog) <= len(best_defs):
+                    break
                 continue
 
             cands_d = [sol_defs]
@@ -30322,7 +30572,8 @@ def recombine_variants(
                                 diag_warn("recombiner_compile_ban", f"{puzzle.id} span-ban compile failed", exc)
 
         # If best_prog currently incurs register spills and shrinking passes stalled,
-        # penalize long-span base edges so CP-SAT can trade extra local nodes for a zero-spill compile.
+        # penalize long-span base edges AND inject local zero-penalty bypass/recompute edges
+        # so CP-SAT can trade extra local nodes for a zero-spill compile.
         if (
             not improved_pass
             and len(best_prog) > len(best_defs)
@@ -30331,6 +30582,10 @@ def recombine_variants(
             spill_excess = len(best_prog) - len(best_defs)
             spill_pen_map = dict(edge_pen_map)
             high_span_base = 0
+            vl_sp = puzzle.value_limit
+            all_known_vals = set(seeds_set) | {e[3] for e in clean_edges}
+            local_by_step = sorted((pos, val) for val, pos in orig_order.items() if val not in seeds_set and pos >= 0)
+            local_clone_edges: set[tuple[str, int, int, int]] = set()
             for e_b in base_edges:
                 oa = orig_order.get(e_b[1], -99)
                 ob = orig_order.get(e_b[2], -99)
@@ -30340,9 +30595,35 @@ def recombine_variants(
                 if max(da, db) >= 24:
                     spill_pen_map[_norm_edge(*e_b)] = max(3, min(12, spill_excess + 2))
                     high_span_base += 1
+                    rv_b = e_b[3]
+                    if orv > 0 and len(local_clone_edges) < 512:
+                        near_ws = [w for p_w, w in local_by_step if 0 < (orv - p_w) <= 18]
+                        for w in near_ws:
+                            if rv_b > w and (rv_b - w) in all_known_vals:
+                                d_w = rv_b - w
+                                o_dw = orig_order.get(d_w, -1)
+                                if d_w in seeds_set or (o_dw >= 0 and abs(orv - o_dw) <= 22):
+                                    ed_l = _norm_edge("+", w, d_w, rv_b)
+                                    local_clone_edges.add(ed_l)
+                                    spill_pen_map[ed_l] = 0
+                            elif w > rv_b and (w - rv_b) in all_known_vals:
+                                d_w = w - rv_b
+                                o_dw = orig_order.get(d_w, -1)
+                                if d_w in seeds_set or (o_dw >= 0 and abs(orv - o_dw) <= 22):
+                                    ed_l = ("-", w, d_w, rv_b)
+                                    local_clone_edges.add(ed_l)
+                                    spill_pen_map[ed_l] = 0
+                            if w > 1 and (rv_b % w) == 0:
+                                q_w = rv_b // w
+                                o_qw = orig_order.get(q_w, -1)
+                                if q_w in seeds_set or (q_w in all_known_vals and o_qw >= 0 and abs(orv - o_qw) <= 22):
+                                    ed_l = _norm_edge("*", w, q_w, rv_b)
+                                    local_clone_edges.add(ed_l)
+                                    spill_pen_map[ed_l] = 0
             if high_span_base > 0:
+                spill_pool = clean_edges | local_clone_edges
                 sol_sp = _solve_hypergraph_cover(
-                    targets, seeds_set, clean_edges, len(best_prog),
+                    targets, seeds_set, spill_pool, len(best_prog),
                     base_defs=best_defs,
                     edge_penalties=spill_pen_map,
                     cpsat_workers=cpsat_workers,
@@ -30908,7 +31189,7 @@ def _solve_puzzle_with_telemetry(
             eff_gpu_bud = max(2.5, policy.gpu_time_budget_s * 0.85 * b_mult)
             eff_wmax_cap = (
                 max(policy.gpu_wave_max_cap, int(prof_w.get("gpu_mitm2_pool", policy.gpu_wave_max_cap)))
-                if policy.gpu_wave_max_cap >= 160_000_000
+                if puzzle.value_limit >= (1 << 39)
                 else policy.gpu_wave_max_cap
             )
             gn_prog = gpu_native_solve_puzzle(
@@ -30954,7 +31235,11 @@ def _solve_puzzle_with_telemetry(
     gn_edges = list(gn_diag.get("pathway_edges") or ())
     combined_post_edges = list(dict.fromkeys(combined_gpu_edges + gn_edges))
     post_var_progs = [p for _, p in candidates if len(p) >= 3] + [p for p in alt_pool if len(p) >= 3]
-    if len(puzzle.targets) >= 3 and post_var_progs and (gn_edges or len(alt_defs_pool) >= 2):
+    has_new_gn_prog = any("gpu_native" in nm for nm, _ in candidates) and (
+        gn_diag.get("saddle_commits", 0) > 0
+        or (candidates and len(candidates[-1][1]) < min((len(p) for nm, p in candidates[:-1]), default=10**9))
+    )
+    if len(puzzle.targets) >= 3 and post_var_progs and (gn_edges or has_new_gn_prog or (len(alt_defs_pool) >= 2 and "recombiner" not in stage_times)):
         t_st_4b = time.perf_counter()
         try:
 # [bundled]             from src.recombiner import recombine_variants
@@ -31356,7 +31641,7 @@ def run(
         # Pre-map MAP_SHARED arena BEFORE fork() with 0 page faults; populate via multi-thread OpenMP cleanly before workers
         try:
             get_clib()
-            prof_u_cap = int(prof0.get("univ_cap", 260_000_000)) if prof0 else 260_000_000
+            prof_u_cap = int(prof0.get("univ_cap", 380_000_000)) if prof0 else 380_000_000
             sh_cap = (
                 prof_u_cap if host_total_gb >= 22.0
                 else (160_000_000 if host_total_gb >= 20.0 else (96_000_000 if (cores >= 4 and (multiprocessing.cpu_count() or 4) <= 4) else 120_000_000))
@@ -31626,6 +31911,24 @@ def run(
                                     f"GPU{did} Server ready ({rep_g.get('dt', 0.0):.1f}s): kernels compiled.",
                                     flush=True,
                                 )
+                if _defer_shared_u_build:
+                    _u_threads_bg = min(8, max(2, host_cpus))
+                    if verbose:
+                        print(f"Populating MAP_SHARED Universal U ({_u_threads_bg} threads) cleanly before worker pool...", flush=True)
+                    try:
+                        _t_ub = time.monotonic()
+                        _info_u = populate_shared_univ_arena(n_threads=_u_threads_bg)
+                        _u_dt = time.monotonic() - _t_ub
+                        if verbose and isinstance(_info_u, dict) and _info_u.get("c99"):
+                            _tm_u = get_ram_telemetry()
+                            print(
+                                f"MAP_SHARED Universal U ready in {_u_dt:.1f}s: {int(_info_u.get('univ_size', 0)):,} nodes "
+                                f"({float(_info_u.get('univ_gb', 0.0)):.2f} GB) | RAM Used {_tm_u['used_gb']:.2f}/{_tm_u['total_gb']:.2f} GB",
+                                flush=True,
+                            )
+                    except Exception as _e_sh:
+                        if verbose:
+                            print(f"Warning: MAP_SHARED Universal U populate failed ({_e_sh!r}); continuing.", flush=True)
                 pool_cm = mp_ctx.Pool(
                     processes=cores,
                     initializer=_init_fork_worker,
@@ -31638,23 +31941,6 @@ def run(
                         time_mult_val,
                     ),
                 )
-                if _defer_shared_u_build:
-                    _u_threads_bg = min(4, max(2, host_cpus))
-                    if verbose:
-                        print(f"Populating MAP_SHARED Universal U ({_u_threads_bg} threads) concurrently with {cores} workers + Dual-T4 Servers...", flush=True)
-                    import threading as _sh_threading
-
-                    def _bg_shared_u_populate() -> None:
-                        try:
-                            _t_ub = time.monotonic()
-                            _info_u = populate_shared_univ_arena(n_threads=_u_threads_bg)
-                            _univ_bg_res["done"] = (_info_u, time.monotonic() - _t_ub)
-                        except Exception as _e_sh:
-                            _univ_bg_res["error"] = repr(_e_sh)
-                            if verbose:
-                                print(f"Warning: MAP_SHARED Universal U populate failed ({_e_sh!r}); continuing.", flush=True)
-
-                    _sh_threading.Thread(target=_bg_shared_u_populate, name="map-shared-u-bg", daemon=True).start()
             else:
 # [bundled]                 from src.solvers.fast_engine import release_universal_dict, detect_host_ram_gb
                 release_universal_dict()

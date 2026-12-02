@@ -397,8 +397,9 @@ def extract_features_v3(
                                 c_sg = 1
                                 c_gbl = g.bit_length()
                         pm = (sv_add, c_d_bl, c_sv_mul, c_r_bl, c_tight, c_sg, c_gbl)
-                        if len(pm_cache) < 131072:
-                            pm_cache[(u, rt)] = pm
+                        if len(pm_cache) >= 131072:
+                            pm_cache.clear()
+                        pm_cache[(u, rt)] = pm
                     sv_add, c_d_bl, c_sv_mul, c_r_bl, c_tight, c_sg, c_gbl = pm
                     if sv_add >= 6:
                         if sv_add > best_sv_rt:

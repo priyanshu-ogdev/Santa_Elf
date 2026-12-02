@@ -539,7 +539,7 @@ def _solve_puzzle_with_telemetry(
             eff_gpu_bud = max(2.5, policy.gpu_time_budget_s * 0.85 * b_mult)
             eff_wmax_cap = (
                 max(policy.gpu_wave_max_cap, int(prof_w.get("gpu_mitm2_pool", policy.gpu_wave_max_cap)))
-                if policy.gpu_wave_max_cap >= 160_000_000
+                if puzzle.value_limit >= (1 << 39)
                 else policy.gpu_wave_max_cap
             )
             gn_prog = gpu_native_solve_puzzle(
@@ -585,7 +585,11 @@ def _solve_puzzle_with_telemetry(
     gn_edges = list(gn_diag.get("pathway_edges") or ())
     combined_post_edges = list(dict.fromkeys(combined_gpu_edges + gn_edges))
     post_var_progs = [p for _, p in candidates if len(p) >= 3] + [p for p in alt_pool if len(p) >= 3]
-    if len(puzzle.targets) >= 3 and post_var_progs and (gn_edges or len(alt_defs_pool) >= 2):
+    has_new_gn_prog = any("gpu_native" in nm for nm, _ in candidates) and (
+        gn_diag.get("saddle_commits", 0) > 0
+        or (candidates and len(candidates[-1][1]) < min((len(p) for nm, p in candidates[:-1]), default=10**9))
+    )
+    if len(puzzle.targets) >= 3 and post_var_progs and (gn_edges or has_new_gn_prog or (len(alt_defs_pool) >= 2 and "recombiner" not in stage_times)):
         t_st_4b = time.perf_counter()
         try:
             from src.recombiner import recombine_variants
@@ -987,7 +991,7 @@ def run(
         # Pre-map MAP_SHARED arena BEFORE fork() with 0 page faults; populate via multi-thread OpenMP cleanly before workers
         try:
             get_clib()
-            prof_u_cap = int(prof0.get("univ_cap", 260_000_000)) if prof0 else 260_000_000
+            prof_u_cap = int(prof0.get("univ_cap", 380_000_000)) if prof0 else 380_000_000
             sh_cap = (
                 prof_u_cap if host_total_gb >= 22.0
                 else (160_000_000 if host_total_gb >= 20.0 else (96_000_000 if (cores >= 4 and (multiprocessing.cpu_count() or 4) <= 4) else 120_000_000))
@@ -1257,6 +1261,24 @@ def run(
                                     f"GPU{did} Server ready ({rep_g.get('dt', 0.0):.1f}s): kernels compiled.",
                                     flush=True,
                                 )
+                if _defer_shared_u_build:
+                    _u_threads_bg = min(8, max(2, host_cpus))
+                    if verbose:
+                        print(f"Populating MAP_SHARED Universal U ({_u_threads_bg} threads) cleanly before worker pool...", flush=True)
+                    try:
+                        _t_ub = time.monotonic()
+                        _info_u = populate_shared_univ_arena(n_threads=_u_threads_bg)
+                        _u_dt = time.monotonic() - _t_ub
+                        if verbose and isinstance(_info_u, dict) and _info_u.get("c99"):
+                            _tm_u = get_ram_telemetry()
+                            print(
+                                f"MAP_SHARED Universal U ready in {_u_dt:.1f}s: {int(_info_u.get('univ_size', 0)):,} nodes "
+                                f"({float(_info_u.get('univ_gb', 0.0)):.2f} GB) | RAM Used {_tm_u['used_gb']:.2f}/{_tm_u['total_gb']:.2f} GB",
+                                flush=True,
+                            )
+                    except Exception as _e_sh:
+                        if verbose:
+                            print(f"Warning: MAP_SHARED Universal U populate failed ({_e_sh!r}); continuing.", flush=True)
                 pool_cm = mp_ctx.Pool(
                     processes=cores,
                     initializer=_init_fork_worker,
@@ -1269,23 +1291,6 @@ def run(
                         time_mult_val,
                     ),
                 )
-                if _defer_shared_u_build:
-                    _u_threads_bg = min(4, max(2, host_cpus))
-                    if verbose:
-                        print(f"Populating MAP_SHARED Universal U ({_u_threads_bg} threads) concurrently with {cores} workers + Dual-T4 Servers...", flush=True)
-                    import threading as _sh_threading
-
-                    def _bg_shared_u_populate() -> None:
-                        try:
-                            _t_ub = time.monotonic()
-                            _info_u = populate_shared_univ_arena(n_threads=_u_threads_bg)
-                            _univ_bg_res["done"] = (_info_u, time.monotonic() - _t_ub)
-                        except Exception as _e_sh:
-                            _univ_bg_res["error"] = repr(_e_sh)
-                            if verbose:
-                                print(f"Warning: MAP_SHARED Universal U populate failed ({_e_sh!r}); continuing.", flush=True)
-
-                    _sh_threading.Thread(target=_bg_shared_u_populate, name="map-shared-u-bg", daemon=True).start()
             else:
                 from src.solvers.fast_engine import release_universal_dict, detect_host_ram_gb
                 release_universal_dict()

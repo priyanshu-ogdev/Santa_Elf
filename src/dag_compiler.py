@@ -642,7 +642,9 @@ def _allocate_schedule(
                     if u not in seeds and death_get(u, 10**9) < nxt:
                         dying_pen += 0.65
                     continue
-                if u in seeds or u in seen:
+                if u in seen:
+                    continue
+                if u in seeds:
                     ok = False
                     break
                 seen.add(u)

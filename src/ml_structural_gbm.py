@@ -284,16 +284,16 @@ def _build_policy_for_regime(puzzle: Puzzle, family: str, feats: list[float]) ->
         d_bud = 14.0
         s_cuts = 3 if deep_bridge else 2
     elif bits >= 48 and n_t >= 10:
-        w0_cap = 88_000_000 if family == "independent" else 72_000_000
-        w_max = 144_000_000 if family == "independent" else 120_000_000
+        w0_cap = 96_000_000 if family == "independent" else 80_000_000
+        w_max = 192_000_000 if family == "independent" else 160_000_000
         t_bud = 18.0 if family == "independent" else 14.0
         d_bud = 10.0
         s_cuts = 2 if (family == "independent" or deep_bridge) else 1
     elif bits >= 38:
-        w0_cap = 48_000_000
-        w_max = 96_000_000
-        t_bud = 10.0
-        d_bud = 7.0
+        w0_cap = 64_000_000
+        w_max = 160_000_000
+        t_bud = 11.0
+        d_bud = 7.5
         s_cuts = 2 if deep_bridge else 1
     else:
         w0_cap = 20_000_000
@@ -338,7 +338,7 @@ def compute_adaptive_time_multiplier(
     total_puzzles: int,
     elapsed_s: float,
     *,
-    target_wall_s: float = 30600.0,
+    target_wall_s: float = 28800.0,
     done_weight: Optional[float] = None,
     total_weight: Optional[float] = None,
     init_elapsed_s: float = 0.0,
@@ -366,7 +366,7 @@ def compute_adaptive_time_multiplier(
         rem = max(1, total_puzzles - done)
         allow_per = rem_budget / float(rem)
         ratio = allow_per / max(0.25, avg_per)
-    lo_floor = 0.85 if solve_el < float(target_wall_s) * 0.25 else 0.50
+    lo_floor = 0.65 if solve_el < float(target_wall_s) * 0.25 else 0.50
     return max(lo_floor, min(1.75, ratio))
 
 

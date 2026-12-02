@@ -36,8 +36,13 @@ def _solve_recombine_cpsat(
     edge_penalties: Optional[dict[tuple[str, int, int, int], int]] = None,
     num_workers: Optional[int] = None,
     time_limit: float = 2.0,
+    out_status: Optional[list[str]] = None,
 ) -> Optional[dict[int, tuple[str, int, int]]]:
     """Exact acyclic hypergraph cover via Warm-Started Multi-Worker OR-Tools CP-SAT."""
+    def _set_st(tag: str) -> None:
+        if out_status is not None:
+            out_status[:] = [tag]
+
     try:
         from ortools.sat.python import cp_model  # type: ignore
     except ImportError as exc:
@@ -47,7 +52,9 @@ def _solve_recombine_cpsat(
             exc,
             fatal_in_strict=True,
         )
+        _set_st("unavailable")
         return None
+    t_cp0 = time.monotonic()
 
     filt_edges = [e for e in edges if e[3] not in free_set]
     if not filt_edges:
@@ -148,15 +155,32 @@ def _solve_recombine_cpsat(
             model.Minimize(sum(use_v))
     else:
         model.Minimize(sum(use_v))
+    rem_cp = float(time_limit) - (time.monotonic() - t_cp0)
+    if rem_cp <= 0.02:
+        _set_st("timeout")
+        return None
     solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = max(0.1, float(time_limit))
+    solver.parameters.max_time_in_seconds = max(0.05, rem_cp)
     if num_workers is None:
         env_w = os.environ.get("SANTA_CPSAT_WORKERS")
-        nw = int(env_w) if env_w and env_w.isdigit() else min(4, max(2, os.cpu_count() or 4))
+        if env_w and env_w.isdigit():
+            nw = int(env_w)
+        elif len(filt_edges) <= 1200 or rem_cp < 0.65:
+            nw = 1
+        else:
+            nw = min(4, max(2, os.cpu_count() or 4))
     else:
-        nw = max(1, int(num_workers))
+        nw = 1 if (len(filt_edges) <= 1200 and rem_cp < 0.55) or rem_cp < 0.35 else max(1, int(num_workers))
     solver.parameters.num_search_workers = nw
     status = solver.Solve(model)
+    if status == cp_model.OPTIMAL:
+        _set_st("optimal")
+    elif status == cp_model.FEASIBLE:
+        _set_st("feasible")
+    elif status == cp_model.INFEASIBLE:
+        _set_st("infeasible")
+    else:
+        _set_st("timeout")
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         diag_info("recombiner_cpsat", f"CP-SAT status={status} (edges={len(filt_edges)}, nw={nw})")
         return None
@@ -280,25 +304,49 @@ def _inject_global_closure_edges(
     ss = set(puzzle.seeds)
     vals = sorted(ss | {e[3] for e in edge_set})
     vset = set(vals)
-    if len(vals) > 1500:
-        step_v = max(1, len(vals) // 650)
-        vals_ap = sorted((ss | set(targets) | set(ref_defs.keys()) | set(vals[::step_v])) & vset)[:950]
+    ref_set = ss | set(targets) | set(ref_defs.keys())
+    if len(vals) > 260:
+        small_hi = sorted(v for v in vals if v <= 4096)[:100]
+        rem_ap = max(1, 280 - min(200, len(ref_set) + len(small_hi)))
+        step_v = max(1, len(vals) // rem_ap)
+        vals_ap = sorted(((ref_set | set(small_hi) | set(vals[::step_v])) & vset))[:280]
     else:
         vals_ap = vals
 
-    # 1. Rank-free All-Pairs V op V -> V closure
-    for i, x in enumerate(vals_ap):
-        for y in vals_ap[i:]:
+    # 1. Rank-free All-Pairs V op V -> V closure (bounded so noisy pools cannot bloat CP-SAT)
+    ap_added = 0
+    ap_budget = 1600
+    vals_prio = [x for x in vals_ap if x in ref_set] + [x for x in vals_ap if x not in ref_set]
+    for i, x in enumerate(vals_prio):
+        if ap_added >= ap_budget:
+            break
+        for y in vals_prio[i:]:
             s = x + y
             if s <= vl and s in vset:
-                edge_set.add(("+", x, y, s))
+                e_p = ("+", min(x, y), max(x, y), s)
+                if e_p not in edge_set:
+                    edge_set.add(e_p)
+                    ap_added += 1
             p = x * y
             if p <= vl and p in vset:
-                edge_set.add(("*", x, y, p))
-            if y > x and (y - x) in vset:
-                edge_set.add(("-", y, x, y - x))
-            if x > 1 and y % x == 0 and (y // x) in vset:
-                edge_set.add(("/", y, x, y // x))
+                e_m = ("*", min(x, y), max(x, y), p)
+                if e_m not in edge_set:
+                    edge_set.add(e_m)
+                    ap_added += 1
+            if x != y:
+                hi, lo = (x, y) if x > y else (y, x)
+                if (hi - lo) in vset:
+                    e_sub = ("-", hi, lo, hi - lo)
+                    if e_sub not in edge_set:
+                        edge_set.add(e_sub)
+                        ap_added += 1
+                if lo > 1 and hi % lo == 0 and (hi // lo) in vset:
+                    e_div = ("/", hi, lo, hi // lo)
+                    if e_div not in edge_set:
+                        edge_set.add(e_div)
+                        ap_added += 1
+            if ap_added >= ap_budget:
+                break
 
     # 2. Distributive sibling factoring & associative reassociation
     for z, (op_z, uz, vz) in ref_defs.items():
@@ -436,17 +484,30 @@ def _solve_hypergraph_cover(
     time_limit: float = 1.5,
 ) -> Optional[dict[int, tuple[str, int, int]]]:
     """Solve exact minimum acyclic DAG cover via Warm-Started Multi-Worker OR-Tools CP-SAT."""
+    t_cov0 = time.monotonic()
+    st_box: list[str] = []
     sol = _solve_recombine_cpsat(
         targets, seeds_set, sorted(edges), cur_best_len,
         base_defs=base_defs, edge_penalties=edge_penalties,
         num_workers=cpsat_workers, time_limit=time_limit,
+        out_status=st_box,
     )
     if sol is not None:
         return sol
+    cp_st = st_box[0] if st_box else "unknown"
+    if cp_st in ("optimal", "infeasible"):
+        return None
+    rem_cov = float(time_limit) - (time.monotonic() - t_cov0)
+    if cp_st in ("timeout", "feasible") and rem_cov < 0.35:
+        return None
     try:
         from src.solvers.dag_synthesizer import _solve_hypergraph_milp
-        diag_warn("recombiner", "CP-SAT returned None; invoking bounded HiGHS backup")
-        return _solve_hypergraph_milp(targets, seeds_set, edges, cur_best_len, time_limit=time_limit)
+        diag_warn("recombiner", f"CP-SAT returned None (status={cp_st}); invoking bounded HiGHS backup")
+        return _solve_hypergraph_milp(
+            targets, seeds_set, edges, cur_best_len,
+            time_limit=max(0.10, rem_cov),
+            skip_cpsat=(cp_st in ("timeout", "feasible")),
+        )
     except Exception as exc:
         diag_warn("recombiner", "hypergraph cover solver failed", exc, fatal_in_strict=isinstance(exc, ImportError))
         return None
@@ -625,12 +686,17 @@ def recombine_variants(
                 if rv not in orig_order:
                     orig_order[rv] = step_i
 
-        # Build edge register-span penalties so equal-size DAG ties favor zero-spill locality
+        # Build edge register-span penalties so equal-size DAG ties favor zero-spill locality,
+        # without adding hundreds of weak penalty terms that slow CP-SAT cardinality bounds.
         edge_pen_map: dict[tuple[str, int, int, int], int] = {}
+        high_span_cands: list[tuple[int, tuple[str, int, int, int]]] = []
+        spill_risk = len(best_defs) >= max(24, puzzle.registers - len(seeds_set) - 8) or len(best_prog) > len(best_defs)
         for e_p in clean_edges:
             en_p = _norm_edge(*e_p)
             if e_p in base_edges or en_p in base_edges:
                 edge_pen_map[en_p] = 0
+                continue
+            if not spill_risk:
                 continue
             oa = orig_order.get(e_p[1], -99)
             ob = orig_order.get(e_p[2], -99)
@@ -641,13 +707,20 @@ def recombine_variants(
                 sa = 0 if (e_p[1] in seeds_set or oa < 0) else abs(orv - oa)
                 sb = 0 if (e_p[2] in seeds_set or ob < 0) else abs(orv - ob)
                 sp_d = max(sa, sb)
-            edge_pen_map[en_p] = 2 if sp_d >= 38 else (1 if sp_d >= 20 else 0)
+            if sp_d >= 38:
+                high_span_cands.append((sp_d, en_p))
+        if high_span_cands:
+            high_span_cands.sort(key=lambda it: -it[0])
+            for sp_d, en_p in high_span_cands[:32]:
+                edge_pen_map[en_p] = 2 if sp_d >= 52 else 1
 
         improved_pass = False
         banned: set[tuple[str, int, int, int]] = set()
         for span_lim in (None, 55, 30):
             rem_s = time_limit - (time.monotonic() - t0)
             if span_lim is not None and rem_s < 0.35:
+                break
+            if pass_idx > 0 and span_lim is None and rem_s < 0.12:
                 break
             pool_e = (
                 clean_edges if span_lim is None
@@ -656,14 +729,19 @@ def recombine_variants(
             pool_reach = _reach_prune(pool_e, seeds_set, targets)
             if not pool_reach:
                 continue
+            cov_lim = min(0.95, max(0.35 if (pass_idx == 0 and span_lim is None) else 0.10, rem_s))
             sol_defs = _solve_hypergraph_cover(
                 targets, seeds_set, pool_reach, cur_best_len,
                 base_defs=best_defs,
                 edge_penalties=edge_pen_map,
                 cpsat_workers=cpsat_workers,
-                time_limit=min(0.95, max(0.20, time_limit - (time.monotonic() - t0))),
+                time_limit=cov_lim,
             )
-            if sol_defs is None or len(sol_defs) >= cur_best_len:
+            if sol_defs is None:
+                continue
+            if len(sol_defs) >= cur_best_len:
+                if span_lim is None and len(best_prog) <= len(best_defs):
+                    break
                 continue
 
             cands_d = [sol_defs]
@@ -733,7 +811,8 @@ def recombine_variants(
                                 diag_warn("recombiner_compile_ban", f"{puzzle.id} span-ban compile failed", exc)
 
         # If best_prog currently incurs register spills and shrinking passes stalled,
-        # penalize long-span base edges so CP-SAT can trade extra local nodes for a zero-spill compile.
+        # penalize long-span base edges AND inject local zero-penalty bypass/recompute edges
+        # so CP-SAT can trade extra local nodes for a zero-spill compile.
         if (
             not improved_pass
             and len(best_prog) > len(best_defs)
@@ -742,6 +821,10 @@ def recombine_variants(
             spill_excess = len(best_prog) - len(best_defs)
             spill_pen_map = dict(edge_pen_map)
             high_span_base = 0
+            vl_sp = puzzle.value_limit
+            all_known_vals = set(seeds_set) | {e[3] for e in clean_edges}
+            local_by_step = sorted((pos, val) for val, pos in orig_order.items() if val not in seeds_set and pos >= 0)
+            local_clone_edges: set[tuple[str, int, int, int]] = set()
             for e_b in base_edges:
                 oa = orig_order.get(e_b[1], -99)
                 ob = orig_order.get(e_b[2], -99)
@@ -751,9 +834,35 @@ def recombine_variants(
                 if max(da, db) >= 24:
                     spill_pen_map[_norm_edge(*e_b)] = max(3, min(12, spill_excess + 2))
                     high_span_base += 1
+                    rv_b = e_b[3]
+                    if orv > 0 and len(local_clone_edges) < 512:
+                        near_ws = [w for p_w, w in local_by_step if 0 < (orv - p_w) <= 18]
+                        for w in near_ws:
+                            if rv_b > w and (rv_b - w) in all_known_vals:
+                                d_w = rv_b - w
+                                o_dw = orig_order.get(d_w, -1)
+                                if d_w in seeds_set or (o_dw >= 0 and abs(orv - o_dw) <= 22):
+                                    ed_l = _norm_edge("+", w, d_w, rv_b)
+                                    local_clone_edges.add(ed_l)
+                                    spill_pen_map[ed_l] = 0
+                            elif w > rv_b and (w - rv_b) in all_known_vals:
+                                d_w = w - rv_b
+                                o_dw = orig_order.get(d_w, -1)
+                                if d_w in seeds_set or (o_dw >= 0 and abs(orv - o_dw) <= 22):
+                                    ed_l = ("-", w, d_w, rv_b)
+                                    local_clone_edges.add(ed_l)
+                                    spill_pen_map[ed_l] = 0
+                            if w > 1 and (rv_b % w) == 0:
+                                q_w = rv_b // w
+                                o_qw = orig_order.get(q_w, -1)
+                                if q_w in seeds_set or (q_w in all_known_vals and o_qw >= 0 and abs(orv - o_qw) <= 22):
+                                    ed_l = _norm_edge("*", w, q_w, rv_b)
+                                    local_clone_edges.add(ed_l)
+                                    spill_pen_map[ed_l] = 0
             if high_span_base > 0:
+                spill_pool = clean_edges | local_clone_edges
                 sol_sp = _solve_hypergraph_cover(
-                    targets, seeds_set, clean_edges, len(best_prog),
+                    targets, seeds_set, spill_pool, len(best_prog),
                     base_defs=best_defs,
                     edge_penalties=spill_pen_map,
                     cpsat_workers=cpsat_workers,

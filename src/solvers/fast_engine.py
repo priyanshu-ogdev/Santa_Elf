@@ -140,14 +140,14 @@ def get_ram_profile(ram_gb: str | float = "auto") -> dict[str, int | float | str
         return {
             "mode": "kaggle_high_ram",
             "eff_gb": eff_gb,
-            "univ_cap": 260_000_000,
-            "univ_ht_pow": 29,
-            "local_cap": 28_000_000,
-            "local_ht_pow": 26,
-            "local_scan": 8_000_000,
-            "per_bucket": 280_000,
-            "mitm_div_scan": 340_000,
-            "p2_cap": 24_000_000,
+            "univ_cap": 380_000_000,
+            "univ_ht_pow": 30,
+            "local_cap": 44_000_000,
+            "local_ht_pow": 27,
+            "local_scan": 12_000_000,
+            "per_bucket": 520_000,
+            "mitm_div_scan": 400_000,
+            "p2_cap": 32_000_000,
             "bidir_divs": 4800,
             "smooth_offset_lim": 240,
             "milp_max_edges": 7_500,
@@ -335,7 +335,7 @@ typedef struct {
     /* POSIX MAP_SHARED zero-wait fork() Universal arena state */
     int       shm_ready;
     size_t    shm_bytes;
-    uint32_t  shm_ht_words;
+    uint64_t  shm_ht_words;
     uint32_t  shm_scan_cap;
     uint32_t  shm_bloom_words;
 } BigDict;
@@ -463,11 +463,35 @@ static void radix_sort_sp(SortPair *a, uint32_t n) {
     free(tmp);
 }
 
+static inline int bd_is_shm_ptr(const BigDict *d, const void *p) {
+    if (!d || d->shm_bytes == 0 || !p) return 0;
+    uintptr_t pu = (uintptr_t)p, du = (uintptr_t)d;
+    return pu >= du && pu < (du + (uintptr_t)d->shm_bytes);
+}
+
 static void free_bigdict(BigDict *d) {
     if (!d) return;
 #ifndef _WIN32
     if (d->shm_bytes > 0) {
-        munmap(d, d->shm_bytes);
+        void *sv = bd_is_shm_ptr(d, d->scan_vals) ? NULL : d->scan_vals;
+        void *sc = bd_is_shm_ptr(d, d->scan_costs) ? NULL : d->scan_costs;
+        void *sl = bd_is_shm_ptr(d, d->scan_lut) ? NULL : d->scan_lut;
+        void *t8v = bd_is_shm_ptr(d, d->tier8_vals) ? NULL : d->tier8_vals;
+        void *t8c = bd_is_shm_ptr(d, d->tier8_costs) ? NULL : d->tier8_costs;
+        void *blm = bd_is_shm_ptr(d, d->bloom) ? NULL : d->bloom;
+        void *dm1 = bd_is_shm_ptr(d, d->db_m1) ? NULL : d->db_m1;
+        void *dm2 = bd_is_shm_ptr(d, d->db_m2) ? NULL : d->db_m2;
+        void *p2v = bd_is_shm_ptr(d, d->p2_vals) ? NULL : d->p2_vals;
+        void *p2i = bd_is_shm_ptr(d, d->p2_ri) ? NULL : d->p2_ri;
+        void *p2j = bd_is_shm_ptr(d, d->p2_rj) ? NULL : d->p2_rj;
+        void *p2l = bd_is_shm_ptr(d, d->p2_lut) ? NULL : d->p2_lut;
+        void *cdi = bd_is_shm_ptr(d, d->cheap_div_idx) ? NULL : d->cheap_div_idx;
+        void *cdc = bd_is_shm_ptr(d, d->cheap_div_cost) ? NULL : d->cheap_div_cost;
+        size_t sbytes = d->shm_bytes;
+        free(sv); free(sc); free(sl); free(t8v); free(t8c); free(blm);
+        free(dm1); free(dm2); free(p2v); free(p2i); free(p2j); free(p2l);
+        free(cdi); free(cdc);
+        munmap(d, sbytes);
         return;
     }
 #endif
@@ -493,7 +517,7 @@ static void free_bigdict(BigDict *d) {
 }
 
 static BigDict* alloc_bigdict(uint32_t cap, uint32_t ht_pow, uint64_t vl) {
-    if (cap > 260000000U) cap = 260000000U;
+    if (cap > 420000000U) cap = 420000000U;
     if (ht_pow < 12U) ht_pow = 12U;
     while ((1ULL << ht_pow) < (uint64_t)cap * 2ULL && ht_pow < 31U) ht_pow++;
     BigDict *d = (BigDict *)calloc(1, sizeof(BigDict));
@@ -631,40 +655,48 @@ typedef struct {
 static inline void univ_par_add(UnivWorkerArg *w, uint64_t v, uint32_t pa, uint32_t pb, uint8_t op, uint8_t cost) {
     BigDict *d = w->d;
     if (v == 0 || v > d->vl || w->local_n >= w->max_idx) return;
+    if (d->seen_bits_arr && v < d->seen_lim && (d->seen_bits_arr[v >> 6] & (1ULL << (v & 63U)))) return;
     int bl = bl64(v);
     if (w->bcap[bl] > 0 && w->bcnt[bl] >= w->bcap[bl]) return;
 
     uint64_t hv = hash64(v);
     uint32_t sh = (uint32_t)(hv >> 58) & (N_SHARDS - 1);
-    if ((int)(sh % (uint32_t)w->n_threads) != w->tid) return;
-    if (d->seen_bits_arr && v < d->seen_lim && (d->seen_bits_arr[v >> 6] & (1ULL << (v & 63U)))) return;
-
     uint32_t sb = sh << d->shard_shift;
     uint32_t sm = d->shard_mask;
     uint32_t h = (uint32_t)hv & sm;
-    for (;;) {
-        int32_t idx = d->ht[sb | h];
-        if (idx < 0) break;
-        if (d->vals[idx] == v) return;
+    uint32_t slot = w->base_idx + w->local_n;
+    d->vals[slot] = v;
+    d->meta[slot] = pack_meta(pa, pb, op, cost);
+    for (uint32_t pr = 0U; pr <= sm; pr++) {
+        int32_t idx = __atomic_load_n(&d->ht[sb | h], __ATOMIC_ACQUIRE);
+        if (idx < 0) {
+            int32_t expected = -1;
+            if (__atomic_compare_exchange_n(&d->ht[sb | h], &expected, (int32_t)slot, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                w->local_n++;
+                w->bcnt[bl]++;
+                return;
+            }
+            idx = expected;
+        }
+        if (idx >= 0 && d->vals[idx] == v) return;
         h = (h + 1U) & sm;
     }
-    uint32_t idx = w->base_idx + w->local_n++;
-    d->vals[idx] = v;
-    d->meta[idx] = pack_meta(pa, pb, op, cost);
-    d->ht[sb | h] = (int32_t)idx;
-    w->bcnt[bl]++;
 }
 
 static void univ_worker_body(UnivWorkerArg *w) {
     BigDict *d = w->d;
+    uint32_t nt = (uint32_t)(w->n_threads > 0 ? w->n_threads : 1);
+    uint32_t tid = (uint32_t)(w->tid >= 0 ? w->tid : 0);
     uint32_t d5 = w->d5_end;
-    uint32_t j_lim = d5 < 520U ? d5 : 520U;
+    uint32_t j_cap = (d->cap >= 200000000U) ? 680U : 520U;
+    uint32_t j_lim = d5 < j_cap ? d5 : j_cap;
     uint32_t pa_end = w->phase_a_end;
     uint32_t span_b = (pa_end > w->d6_end) ? (pa_end - w->d6_end) : 0U;
-    uint32_t stride_i = (span_b > 220000U) ? (span_b / 220000U) : 1U;
+    uint32_t target_is = (d->cap >= 200000000U) ? 900000U : 440000U;
+    uint32_t stride_i = (span_b > target_is) ? (span_b / target_is) : 1U;
     if (stride_i < 1U) stride_i = 1U;
     uint64_t since_add = 0ULL;
-    for (uint32_t i = w->d6_end; i < pa_end && w->local_n < w->max_idx; i += stride_i) {
+    for (uint32_t i = w->d6_end + tid * stride_i; i < pa_end && w->local_n < w->max_idx; i += nt * stride_i) {
         uint64_t a = d->vals[i];
         if (a == 0ULL || bl64(a) > 40) continue;
         uint32_t prev_n = w->local_n;
@@ -682,23 +714,24 @@ static void univ_worker_body(UnivWorkerArg *w) {
         }
         if ((w->local_n - prev_n) < 6U) {
             since_add += j_lim;
-            if (since_add > 350000ULL) break;
+            if (since_add > 450000ULL) break;
         } else {
             since_add = 0ULL;
         }
     }
-    /* Parallel Phase C: bounded Phase A x d6 fallback across threads to top up 25..36b bands quickly */
-    if (w->local_n < (w->max_idx * 90U) / 100U && pa_end > w->d6_end) {
-        uint32_t stride_a = (pa_end - w->d6_end) > 6000U ? ((pa_end - w->d6_end) / 6000U) : 1U;
+    /* Parallel Phase C: disjoint-partitioned Phase A x d6 fallback to saturate high-value bands quickly */
+    if (w->local_n < (w->max_idx * 94U) / 100U && pa_end > w->d6_end) {
+        uint32_t tgt_ca = (d->cap >= 200000000U) ? 24000U : 10000U;
+        uint32_t stride_a = span_b > tgt_ca ? (span_b / tgt_ca) : 1U;
         uint32_t stride_b = (w->d6_end - d5) > 900U ? ((w->d6_end - d5) / 900U) : 1U;
         uint64_t since_c = 0ULL;
-        for (uint32_t i = w->d6_end; i < pa_end && w->local_n < w->max_idx; i += stride_a) {
+        for (uint32_t i = w->d6_end + tid * stride_a; i < pa_end && w->local_n < w->max_idx; i += nt * stride_a) {
             uint64_t a = d->vals[i];
-            if (a == 0ULL || bl64(a) > 36) continue;
+            if (a == 0ULL || bl64(a) > 38) continue;
             uint32_t prev_c = w->local_n;
             for (uint32_t j = d5; j < w->d6_end && w->local_n < w->max_idx; j += stride_b) {
                 uint64_t b = d->vals[j];
-                if (bl64(b) > 36) continue;
+                if (bl64(b) > 38) continue;
                 u128 p = (u128)a * (u128)b;
                 if (p <= (u128)d->vl) univ_par_add(w, (uint64_t)p, i, j, OP_MUL, 9);
                 u128 s = (u128)a + (u128)b;
@@ -711,11 +744,15 @@ static void univ_worker_body(UnivWorkerArg *w) {
             }
             if ((w->local_n - prev_c) < 3U) {
                 since_c += 900ULL;
-                if (since_c > 250000ULL) break;
+                if (since_c > 320000ULL) break;
             } else {
                 since_c = 0ULL;
             }
         }
+    }
+    if (w->local_n < w->max_idx) {
+        d->vals[w->base_idx + w->local_n] = 0ULL;
+        d->meta[w->base_idx + w->local_n] = 0ULL;
     }
 }
 
@@ -847,21 +884,23 @@ static void _populate_univ_bigdict(BigDict *d, int n_threads) {
         }
     }
     if (d->scan_vals && d->scan_costs) {
+        uint32_t lim_lo = max_udiv / 3U;
+        uint32_t lim_mid = max_udiv - lim_lo;
         uint32_t cnt_lo = 0, cnt_mid = 0, out_u = 0;
         for (uint32_t k = 1; k < cap && out_u < max_udiv; k++) {
             uint64_t v = d->vals[k];
             if (v <= 1ULL) continue;
             int bl = bl64(v);
-            if (bl <= 23 && cnt_lo < 400000U) {
+            if (bl <= 23 && cnt_lo < lim_lo) {
                 d->scan_vals[out_u] = v;
                 d->scan_costs[out_u] = meta_cost(d->meta[k]);
                 cnt_lo++; out_u++;
-            } else if (bl >= 24 && bl <= 34 && cnt_mid < 800000U) {
+            } else if (bl >= 24 && bl <= 34 && cnt_mid < lim_mid) {
                 d->scan_vals[out_u] = v;
                 d->scan_costs[out_u] = meta_cost(d->meta[k]);
                 cnt_mid++; out_u++;
             }
-            if (cnt_lo >= 400000U && cnt_mid >= 800000U) break;
+            if (cnt_lo >= lim_lo && cnt_mid >= lim_mid) break;
         }
         if (out_u > 1U) {
             SortPair *sp_u = (SortPair *)malloc((size_t)out_u * sizeof(SortPair));
@@ -900,7 +939,7 @@ EXPORT void* fe_univ_alloc_shared(uint32_t cap, uint32_t ht_pow) {
     (void)cap; (void)ht_pow;
     return NULL;
 #else
-    if (cap > 260000000U) cap = 260000000U;
+    if (cap > 420000000U) cap = 420000000U;
     if (ht_pow < 12U) ht_pow = 12U;
     while ((1ULL << ht_pow) < (uint64_t)cap * 2ULL && ht_pow < 31U) ht_pow++;
     uint64_t ht_size = 1ULL << ht_pow;
@@ -909,7 +948,7 @@ EXPORT void* fe_univ_alloc_shared(uint32_t cap, uint32_t ht_pow) {
     else if (cap >= 6000000U) sbits = 27U;
     else if (cap >= 1500000U) sbits = 26U;
     size_t seen_words = (size_t)1ULL << (sbits - 6U);
-    uint32_t max_udiv = 1200000U;
+    uint32_t max_udiv = (cap >= 200000000U) ? 2400000U : 1200000U;
     uint32_t blm_words = (cap > 40000000U) ? (1U << 24) : (1U << 21);
 
     size_t sz_hd = (sizeof(BigDict) + 63ULL) & ~63ULL;
@@ -948,7 +987,7 @@ EXPORT void* fe_univ_alloc_shared(uint32_t cap, uint32_t ht_pow) {
     d->alloc_bytes = (uint64_t)tot;
     d->shm_ready = 0;
     d->shm_bytes = tot;
-    d->shm_ht_words = (uint32_t)ht_size;
+    d->shm_ht_words = (uint64_t)ht_size;
     d->shm_scan_cap = max_udiv;
     d->shm_bloom_words = blm_words;
     return d;
@@ -1176,6 +1215,7 @@ EXPORT void* fe_local_create(
     /* Layer 2: bounded representative pairs descending by bit-length */
     uint16_t l2_max = (cap >= 16000000U) ? 18U : ((cap >= 8000000U) ? 17U : 16U);
     uint32_t per_bl_rep = (cap >= 16000000U) ? 520U : ((cap >= 8000000U) ? 240U : 200U);
+    if (cap >= 36000000U) { l2_max = 19U; per_bl_rep = 680U; }
     int top_rep_bl = bl64(vl);
     int rep_hi_cap = (cap >= 8000000U) ? 60 : 52;
     if (top_rep_bl > rep_hi_cap) top_rep_bl = rep_hi_cap;
@@ -1225,6 +1265,7 @@ EXPORT void* fe_local_create(
         uint32_t j_lim_cap = (cap >= 16000000U) ? 1400U : 650U;
         uint32_t j_lim = base_end < j_lim_cap ? base_end : j_lim_cap;
         uint32_t max_i_span = (cap >= 16000000U) ? 450000U : ((cap >= 8000000U) ? 220000U : 150000U);
+        if (cap >= 36000000U) { l3a_bl = 56; j_lim_cap = 1600U; j_lim = base_end < j_lim_cap ? base_end : j_lim_cap; max_i_span = 680000U; }
         uint32_t i_step = (cur_n - base_end) > max_i_span ? ((cur_n - base_end) / max_i_span) : 1U;
         for (uint32_t i = base_end; i < cur_n && d->n < cap; i += i_step) {
             uint64_t a = d->vals[i];

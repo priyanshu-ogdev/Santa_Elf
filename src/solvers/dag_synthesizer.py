@@ -2092,6 +2092,7 @@ def _solve_hypergraph_milp(
     time_limit: float = 1.0,
     mip_rel_gap: float = 0.005,
     max_cut_iters: int = 8,
+    skip_cpsat: bool = False,
 ) -> Optional[dict[int, tuple[str, int, int]]]:
     """
     Exact directed hypergraph extraction over `edge_set` relative to `free_set`.
@@ -2099,6 +2100,7 @@ def _solve_hypergraph_milp(
     constraints directly (no lazy cycle-cut overhead), keeping SciPy HiGHS only
     when OR-Tools is unavailable in non-strict mode.
     """
+    t_hm0 = time.monotonic()
     filt_edges = sorted(e for e in edge_set if e[3] not in free_set)
     if not filt_edges:
         return None
@@ -2107,129 +2109,135 @@ def _solve_hypergraph_milp(
         return {}
 
     # Primary: Warm-Started Multi-Worker OR-Tools CP-SAT
-    try:
-        from ortools.sat.python import cp_model  # type: ignore
+    if not skip_cpsat:
+        try:
+            from ortools.sat.python import cp_model  # type: ignore
 
-        reachable = set(free_set)
-        ch = True
-        while ch:
-            ch = False
-            for _, a, b, rv in filt_edges:
-                if rv not in reachable and a in reachable and b in reachable:
-                    reachable.add(rv)
-                    ch = True
-        cp_edges = [
-            e for e in filt_edges
-            if e[0] in ("+", "-", "*", "/") and e[1] in reachable and e[2] in reachable and e[3] in reachable
-        ]
-        if not all(t in reachable for t in req):
-            return None
-        non_free = sorted({e[3] for e in cp_edges} | set(req))
-        if not non_free:
-            return {}
-        v2i = {v: i for i, v in enumerate(non_free)}
-        nv = len(non_free)
-        m = cp_model.CpModel()
-        use_v = [m.NewBoolVar(f"v{i}") for i in range(nv)]
-        rank = [m.NewIntVar(0, nv, f"r{i}") for i in range(nv)]
-        ine: list[list[int]] = [[] for _ in range(nv)]
-        use_e = [m.NewBoolVar(f"e{ei}") for ei in range(len(cp_edges))]
+            reachable = set(free_set)
+            ch = True
+            while ch:
+                ch = False
+                for _, a, b, rv in filt_edges:
+                    if rv not in reachable and a in reachable and b in reachable:
+                        reachable.add(rv)
+                        ch = True
+            cp_edges = [
+                e for e in filt_edges
+                if e[0] in ("+", "-", "*", "/") and e[1] in reachable and e[2] in reachable and e[3] in reachable
+            ]
+            if not all(t in reachable for t in req):
+                return None
+            non_free = sorted({e[3] for e in cp_edges} | set(req))
+            if not non_free:
+                return {}
+            v2i = {v: i for i, v in enumerate(non_free)}
+            nv = len(non_free)
+            m = cp_model.CpModel()
+            use_v = [m.NewBoolVar(f"v{i}") for i in range(nv)]
+            rank = [m.NewIntVar(0, nv, f"r{i}") for i in range(nv)]
+            ine: list[list[int]] = [[] for _ in range(nv)]
+            use_e = [m.NewBoolVar(f"e{ei}") for ei in range(len(cp_edges))]
 
-        base_edges_n: set[tuple[str, int, int, int]] = set()
-        topo_r: dict[int, int] = {s: 0 for s in free_set}
-        if base_defs:
-            base_edges_n = {
-                (op, min(a, b) if op in ("+", "*") else a, max(a, b) if op in ("+", "*") else b, rv)
-                for rv, (op, a, b) in base_defs.items()
-            }
-            rem_t = {k: v for k, v in base_defs.items() if k not in free_set}
-            while rem_t:
-                prog = False
-                for rv, (_, a, b) in list(rem_t.items()):
-                    if a in topo_r and b in topo_r:
-                        topo_r[rv] = 1 + max(topo_r[a], topo_r[b])
-                        del rem_t[rv]
-                        prog = True
-                if not prog:
-                    break
-
-        for ei, (op, a, b, rv) in enumerate(cp_edges):
-            ri = v2i[rv]
-            ine[ri].append(ei)
-            if a not in free_set:
-                ai = v2i[a]
-                m.AddImplication(use_e[ei], use_v[ai])
-                m.Add(rank[ri] >= rank[ai] + 1).OnlyEnforceIf(use_e[ei])
-            if b not in free_set and b != a:
-                bi = v2i[b]
-                m.AddImplication(use_e[ei], use_v[bi])
-                m.Add(rank[ri] >= rank[bi] + 1).OnlyEnforceIf(use_e[ei])
-            if base_edges_n:
-                en = (op, min(a, b) if op in ("+", "*") else a, max(a, b) if op in ("+", "*") else b, rv)
-                m.AddHint(use_e[ei], 1 if (en in base_edges_n or (op, a, b, rv) in base_edges_n) else 0)
-
-        for i, v in enumerate(non_free):
-            if not ine[i]:
-                m.Add(use_v[i] == 0)
-            else:
-                m.Add(sum(use_e[ei] for ei in ine[i]) == use_v[i])
+            base_edges_n: set[tuple[str, int, int, int]] = set()
+            topo_r: dict[int, int] = {s: 0 for s in free_set}
             if base_defs:
-                m.AddHint(use_v[i], 1 if v in base_defs else 0)
-                if v in topo_r:
-                    m.AddHint(rank[i], topo_r[v])
+                base_edges_n = {
+                    (op, min(a, b) if op in ("+", "*") else a, max(a, b) if op in ("+", "*") else b, rv)
+                    for rv, (op, a, b) in base_defs.items()
+                }
+                rem_t = {k: v for k, v in base_defs.items() if k not in free_set}
+                while rem_t:
+                    prog = False
+                    for rv, (_, a, b) in list(rem_t.items()):
+                        if a in topo_r and b in topo_r:
+                            topo_r[rv] = 1 + max(topo_r[a], topo_r[b])
+                            del rem_t[rv]
+                            prog = True
+                    if not prog:
+                        break
 
-        for t in req:
-            m.Add(use_v[v2i[t]] == 1)
-        if base_defs and all(t in base_defs or t in free_set for t in req):
-            m.Add(sum(use_v) <= len(base_defs))
-        m.Minimize(sum(use_v))
-
-        sv = cp_model.CpSolver()
-        sv.parameters.max_time_in_seconds = max(0.1, float(time_limit))
-        env_w = os.environ.get("SANTA_CPSAT_WORKERS")
-        nw = cpsat_workers if cpsat_workers is not None else (
-            int(env_w) if env_w and env_w.isdigit() else (1 if len(cp_edges) <= 800 else min(4, max(2, os.cpu_count() or 4)))
-        )
-        sv.parameters.num_search_workers = max(1, int(nw))
-        status = sv.Solve(m)
-        if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-            chosen: dict[int, tuple[str, int, int]] = {}
             for ei, (op, a, b, rv) in enumerate(cp_edges):
-                if sv.BooleanValue(use_e[ei]):
-                    chosen[rv] = (op, a, b)
-            keep: dict[int, tuple[str, int, int]] = {}
-            stk = list(req)
-            vis = set(free_set)
-            ok = True
-            while stk:
-                u = stk.pop()
-                if u in vis:
-                    continue
-                if u not in chosen:
-                    ok = False
-                    break
-                vis.add(u)
-                keep[u] = chosen[u]
-                _, pa, pb = chosen[u]
-                if pa not in vis:
-                    stk.append(pa)
-                if pb not in vis:
-                    stk.append(pb)
-            if ok and len(keep) < cur_sub_len:
-                return keep
-            return None
-        if status in (cp_model.INFEASIBLE,):
-            return None
-    except ImportError as exc_cp:
-        diag_warn(
-            "dag_cpsat",
-            "ortools unavailable; install ortools for fast exact hypergraph extraction",
-            exc_cp,
-            fatal_in_strict=True,
-        )
-    except Exception as exc_cp2:
-        diag_warn("dag_cpsat", "CP-SAT hypergraph solve failed; trying SciPy HiGHS backup", exc_cp2)
+                ri = v2i[rv]
+                ine[ri].append(ei)
+                if a not in free_set:
+                    ai = v2i[a]
+                    m.AddImplication(use_e[ei], use_v[ai])
+                    m.Add(rank[ri] >= rank[ai] + 1).OnlyEnforceIf(use_e[ei])
+                if b not in free_set and b != a:
+                    bi = v2i[b]
+                    m.AddImplication(use_e[ei], use_v[bi])
+                    m.Add(rank[ri] >= rank[bi] + 1).OnlyEnforceIf(use_e[ei])
+                if base_edges_n:
+                    en = (op, min(a, b) if op in ("+", "*") else a, max(a, b) if op in ("+", "*") else b, rv)
+                    m.AddHint(use_e[ei], 1 if (en in base_edges_n or (op, a, b, rv) in base_edges_n) else 0)
 
+            for i, v in enumerate(non_free):
+                if not ine[i]:
+                    m.Add(use_v[i] == 0)
+                else:
+                    m.Add(sum(use_e[ei] for ei in ine[i]) == use_v[i])
+                if base_defs:
+                    m.AddHint(use_v[i], 1 if v in base_defs else 0)
+                    if v in topo_r:
+                        m.AddHint(rank[i], topo_r[v])
+
+            for t in req:
+                m.Add(use_v[v2i[t]] == 1)
+            if base_defs and all(t in base_defs or t in free_set for t in req):
+                m.Add(sum(use_v) <= len(base_defs))
+            m.Minimize(sum(use_v))
+
+            rem_cp_m = float(time_limit) - (time.monotonic() - t_hm0)
+            if rem_cp_m > 0.02:
+                sv = cp_model.CpSolver()
+                sv.parameters.max_time_in_seconds = max(0.05, rem_cp_m)
+                env_w = os.environ.get("SANTA_CPSAT_WORKERS")
+                nw = cpsat_workers if cpsat_workers is not None else (
+                    int(env_w) if env_w and env_w.isdigit() else (1 if len(cp_edges) <= 800 else min(4, max(2, os.cpu_count() or 4)))
+                )
+                sv.parameters.num_search_workers = max(1, int(nw))
+                status = sv.Solve(m)
+                if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                    chosen: dict[int, tuple[str, int, int]] = {}
+                    for ei, (op, a, b, rv) in enumerate(cp_edges):
+                        if sv.BooleanValue(use_e[ei]):
+                            chosen[rv] = (op, a, b)
+                    keep: dict[int, tuple[str, int, int]] = {}
+                    stk = list(req)
+                    vis = set(free_set)
+                    ok = True
+                    while stk:
+                        u = stk.pop()
+                        if u in vis:
+                            continue
+                        if u not in chosen:
+                            ok = False
+                            break
+                        vis.add(u)
+                        keep[u] = chosen[u]
+                        _, pa, pb = chosen[u]
+                        if pa not in vis:
+                            stk.append(pa)
+                        if pb not in vis:
+                            stk.append(pb)
+                    if ok and len(keep) < cur_sub_len:
+                        return keep
+                    if status == cp_model.OPTIMAL:
+                        return None
+                if status in (cp_model.INFEASIBLE,):
+                    return None
+        except ImportError as exc_cp:
+            diag_warn(
+                "dag_cpsat",
+                "ortools unavailable; install ortools for fast exact hypergraph extraction",
+                exc_cp,
+                fatal_in_strict=True,
+            )
+        except Exception as exc_cp2:
+            diag_warn("dag_cpsat", "CP-SAT hypergraph solve failed; trying SciPy HiGHS backup", exc_cp2)
+
+    if (float(time_limit) - (time.monotonic() - t_hm0)) <= 0.05:
+        return None
     try:
         import numpy as np
         from scipy.optimize import milp, LinearConstraint, Bounds
@@ -2238,7 +2246,7 @@ def _solve_hypergraph_milp(
         return None
 
     banned_cycles: list[list[int]] = []
-    t0 = time.monotonic()
+    t0 = t_hm0
     for _ in range(max_cut_iters):
         rem_t = time_limit - (time.monotonic() - t0)
         if rem_t <= 0.02:

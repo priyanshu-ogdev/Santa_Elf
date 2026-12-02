@@ -186,10 +186,10 @@ def test_stage_c_soa_p2_radix64_and_kaggle_profile():
     from src.solvers.fast_engine import get_ram_profile
 
     kprof = get_ram_profile("kaggle_high_ram")
-    assert kprof["univ_cap"] == 240_000_000
-    assert kprof["local_cap"] == 28_000_000
-    assert kprof["local_scan"] == 8_000_000
-    assert kprof["p2_cap"] == 24_000_000
+    assert kprof["univ_cap"] == 380_000_000
+    assert kprof["local_cap"] == 44_000_000
+    assert kprof["local_scan"] == 12_000_000
+    assert kprof["p2_cap"] == 32_000_000
 
     p = Puzzle(
         id="test_stagec_soa",
