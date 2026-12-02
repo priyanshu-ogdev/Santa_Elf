@@ -102,6 +102,11 @@ def is_gpu_pair_idle() -> bool:
     return bool(_GPU_MULTI_ACTIVE)
 
 
+def has_gpu_rpc_overlap() -> bool:
+    """Return True when dedicated external GPU RPC server processes handle GPU requests."""
+    return _GPU_RPC_CLIENT is not None and not _GPU_SERVER_LOCAL
+
+
 def _select_gpu_device(n_devs: int) -> int:
     nd = max(1, int(n_devs))
     if _GPU_WORKER_SLOT is not None:
@@ -704,12 +709,13 @@ __device__ __forceinline__ unsigned long long pack_rem_cand(
 ) {
     unsigned int bl = u64_bitlen(rem);
     unsigned int bl_c = (bl > 63U) ? 63U : bl;
-    unsigned int top4 = (bl <= 5U) ? (unsigned int)(rem & 0xFU)
-                                   : (unsigned int)((rem >> (bl - 5U)) & 0xFU);
     unsigned int bc_c = (b_cost > 31U) ? 31U : b_cost;
-    return (((unsigned long long)(bl_c & 0x3FU)) << 58)
-         | (((unsigned long long)(top4 & 0xFU)) << 54)
-         | (((unsigned long long)(bc_c & 0x1FU)) << 49)
+    unsigned int est_tot = bc_c + ((bl_c + 2U) >> 2);
+    if (est_tot > 63U) est_tot = 63U;
+    unsigned int bc_tie = (bc_c > 7U) ? 7U : bc_c;
+    return (((unsigned long long)(est_tot & 0x3FU)) << 58)
+         | (((unsigned long long)(bl_c & 0x3FU)) << 52)
+         | (((unsigned long long)(bc_tie & 7U)) << 49)
          | (((unsigned long long)(qi & 0xFFFFU)) << 33)
          | (((unsigned long long)(yi & 0x1FFFFFFU)) << 8)
          | (((unsigned long long)((off + 64) & 0x7F)) << 1)
@@ -1406,7 +1412,9 @@ void k_mitm_near_sum(
             if (bl <= max_rem_bits && bl + 8U <= q_bl && (bc + cx + 3U) < 40U) {
                 unsigned int sgn = (qv > x) ? 0U : 1U;
                 unsigned int sc = bc + cx + 1U;
-                unsigned long long rpk = (((unsigned long long)(bl & 0x3FU)) << 58)
+                unsigned int rank_n = sc + ((bl + 2U) >> 2);
+                if (rank_n > 63U) rank_n = 63U;
+                unsigned long long rpk = (((unsigned long long)(rank_n & 0x3FU)) << 58)
                                        | (((unsigned long long)(qi & 0xFFFFU)) << 42)
                                        | (((unsigned long long)((unsigned int)idx & 0xFFFFFFFU)) << 14)
                                        | (((unsigned long long)(sc & 0x3FU)) << 8)
@@ -3406,7 +3414,28 @@ def _gpu_probe_queries(
                             sel_yis = [h[2] for h in hub_yis[:128] if h[2] < n_y]
                             if sel_yis:
                                 hub_vals_h = [int(v) for v in cp.asnumpy(y_arr[cp.asarray(np.array(sel_yis, dtype=np.int64))])]
-                                _reconstruct_batch(hub_vals_h)
+                                res_q_parts: list[int] = list(hub_vals_h)
+                                res_bridge_cands: list[tuple[int, int, int, int, str]] = []
+                                for hv in hub_vals_h[:48]:
+                                    if hv <= 15:
+                                        continue
+                                    for tv_h in tp_t_list:
+                                        if tv_h <= hv:
+                                            continue
+                                        qh, rh = divmod(tv_h, hv)
+                                        if rh == 0:
+                                            res_bridge_cands.append((tv_h, hv, qh, 0, "+"))
+                                            res_q_parts.append(qh)
+                                        else:
+                                            if qh >= 1:
+                                                res_bridge_cands.append((tv_h, hv, qh, rh, "+"))
+                                                res_q_parts.append(qh)
+                                                res_q_parts.append(rh)
+                                            if (qh + 1) * hv <= vl:
+                                                res_bridge_cands.append((tv_h, hv, qh + 1, hv - rh, "-"))
+                                                res_q_parts.append(qh + 1)
+                                                res_q_parts.append(hv - rh)
+                                _reconstruct_batch(res_q_parts)
                                 for hv in hub_vals_h:
                                     rh = memo_val_recs.get(hv)
                                     if rh is not None:
@@ -3415,6 +3444,37 @@ def _gpu_probe_queries(
                                             for st in rh:
                                                 if apply_op(st[0], st[1], st[2], vl) == st[3]:
                                                     out_tpair_edges.append(st)
+                                for tv_h, hv, qv, rem_v, op_sgn in res_bridge_cands:
+                                    r_h = memo_val_recs.get(hv)
+                                    r_q = [] if qv == 1 else memo_val_recs.get(qv)
+                                    r_r = [] if rem_v == 0 else memo_val_recs.get(rem_v)
+                                    if r_h is None or r_q is None or r_r is None:
+                                        continue
+                                    prod_h = hv * qv
+                                    if prod_h <= 0 or prod_h > vl:
+                                        continue
+                                    b_seq: list[tuple[str, int, int, int]] = []
+                                    seen_b = set(s0_set)
+                                    for st in r_h + r_q + r_r:
+                                        if st[3] not in seen_b:
+                                            seen_b.add(st[3])
+                                            b_seq.append(st)
+                                    if qv > 1 and prod_h not in seen_b:
+                                        b_seq.append(("*", hv, qv, prod_h))
+                                        seen_b.add(prod_h)
+                                    if rem_v > 0 and tv_h not in seen_b:
+                                        b_seq.append((op_sgn, prod_h, rem_v, tv_h))
+                                        seen_b.add(tv_h)
+                                    if tv_h in seen_b and b_seq and all(apply_op(st[0], st[1], st[2], vl) == st[3] for st in b_seq):
+                                        avail_b = set(s0_set)
+                                        if all((st[1] in avail_b and st[2] in avail_b and (avail_b.add(st[3]) or True)) for st in b_seq):
+                                            prev_r = results.get(tv_h)
+                                            if prev_r is None or len(b_seq) < prev_r[0]:
+                                                results[tv_h] = (len(b_seq), b_seq)
+                                            if out_topk is not None:
+                                                out_topk.setdefault(tv_h, []).append((len(b_seq), b_seq))
+                                            if out_tpair_edges is not None:
+                                                out_tpair_edges.extend(b_seq)
                             del tp_vals_res_g, top_hubs_g
                         if len(tp_t_list) >= 2 and tp_mults:
                             n_tp = len(tp_t_list)
@@ -3855,21 +3915,29 @@ def _gpu_probe_queries(
                                 if not prio_hq:
                                     prio_hq = [cq for cq in target_queries if 0 < cq[0] <= vl]
                                 prio_hq.sort(key=lambda cq: (-int(cq[1]), -cq[0].bit_length()))
-                                n_lanes_max = 1 if vl >= (1 << 61) else (4 if vl >= (1 << 60) else 16)
-                                max_hb_tot = (min(64, n_lanes_max * 2) if n_lanes_max >= 16 else (n_lanes_max * 4 if n_lanes_max >= 4 else 6))
+                                n_lanes_max = 1 if vl >= (1 << 61) else (8 if vl >= (1 << 60) else 16)
+                                max_hb_tot = (min(64, max(32, len(prio_hq))) if n_lanes_max >= 8 else 8)
                                 hb_tgts_all = [cq[0] for cq in prio_hq[:max_hb_tot]]
                                 hb_gates = {cq[0]: int(cq[1]) for cq in prio_hq[:max_hb_tot]}
                                 hb_m_cands: list[int] = [int(v) for v in s0 if 2 <= v <= 100_000]
                                 hb_m_cands.extend([int(v) for v in s0 if v > 100_000][:256])
                                 if tpair_targets:
-                                    hb_m_cands.extend(sorted(int(t) for t in tpair_targets if 2 <= int(t) <= min(vl, 1_000_000))[:64])
-                                if len(hb_m_cands) < 1024:
-                                    cheap_pool_idx = cp.where((cost_gpu <= 4) & (pool_gpu >= 2) & (pool_gpu <= 1_000_000))[0][:1024]
-                                    if len(cheap_pool_idx) > 0:
-                                        hb_m_cands.extend(int(v) for v in cp.asnumpy(pool_gpu[cheap_pool_idx]))
-                                    if len(hb_m_cands) < 256 and n_y > 0:
-                                        hb_m_cands.extend(int(v) for v in cp.asnumpy(y_arr[:256]) if 2 <= int(v) <= 1_000_000)
-                                hb_m_uniq = sorted({v for v in hb_m_cands if 2 <= v <= vl})[:1024]
+                                    hb_m_cands.extend(sorted(int(t) for t in tpair_targets if 2 <= int(t) <= min(vl, 1 << 32))[:64])
+                                lo_hb_idx = cp.where((cost_gpu <= 4) & (pool_gpu >= 2) & (pool_gpu <= 1_000_000))[0]
+                                if len(lo_hb_idx) > 0:
+                                    st_lo_h = max(1, int(len(lo_hb_idx)) // 1800)
+                                    hb_m_cands.extend(int(v) for v in cp.asnumpy(pool_gpu[lo_hb_idx[::st_lo_h][:1800]]))
+                                del lo_hb_idx
+                                hi_lim_hb = min(vl, 1 << 32)
+                                if hi_lim_hb > 1_000_000:
+                                    hi_hb_idx = cp.where((cost_gpu <= 5) & (pool_gpu > 1_000_000) & (pool_gpu <= hi_lim_hb))[0]
+                                    if len(hi_hb_idx) > 0:
+                                        st_hi_h = max(1, int(len(hi_hb_idx)) // 1800)
+                                        hb_m_cands.extend(int(v) for v in cp.asnumpy(pool_gpu[hi_hb_idx[::st_hi_h][:1800]]))
+                                    del hi_hb_idx
+                                if len(hb_m_cands) < 512 and n_y > 0:
+                                    hb_m_cands.extend(int(v) for v in cp.asnumpy(y_arr[:1024]) if 2 <= int(v) <= hi_lim_hb)
+                                hb_m_uniq = sorted({v for v in hb_m_cands if 2 <= v <= vl})[:3584]
                                 if hb_tgts_all and hb_m_uniq:
                                     hm_np = np.array(hb_m_uniq, dtype=np.uint64)
                                     hm_pos = cp.clip(cp.searchsorted(pool_gpu, cp.asarray(hm_np)), 0, n_pool - 1)
@@ -3932,8 +4000,8 @@ def _gpu_probe_queries(
                                             del hb_t_g
                                             n_d1 = min(int(b_cnt_g.item()), max_b)
                                             if n_d1 > 0 and max_b > n_d1 + 1024:
-                                                n_m2 = min(n_hm, 420 if max_b >= 8_000_000 else 320)
-                                                d1_lim = min(n_d1, 48_000 if max_b >= 8_000_000 else 32_000)
+                                                n_m2 = min(n_hm, 960 if max_b >= 8_000_000 else 512)
+                                                d1_lim = min(n_d1, 160_000 if max_b >= 8_000_000 else 64_000)
                                                 tot_d2 = d1_lim * n_m2
                                                 k_bd2(
                                                     ((tot_d2 + blk - 1) // blk,), (blk,),
@@ -5391,7 +5459,7 @@ def gpu_discover_puzzle_edges(
     if not queries:
         return []
 
-    use_y = 98_304 if max_s2 >= 180_000_000 else (65_536 if max_s2 >= 90_000_000 else 32_768)
+    use_y = 131_072 if max_s2 >= 220_000_000 else (98_304 if max_s2 >= 180_000_000 else (65_536 if max_s2 >= 90_000_000 else 32_768))
     use_rad = 14 if max_s2 >= 180_000_000 else (10 if max_s2 >= 90_000_000 else 8)
     topk_hits: dict[int, list[tuple[int, list[tuple[str, int, int, int]]]]] = {}
     tpair_edges: list[tuple[str, int, int, int]] = []

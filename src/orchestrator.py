@@ -51,6 +51,7 @@ from src.mitm2_engine import (
     gpu_discover_puzzle_edges,
     gpu_native_solve_puzzle,
     has_gpu_mitm,
+    has_gpu_rpc_overlap,
     is_gpu_pair_idle,
     set_gpu_multi_active,
     set_gpu_worker_slot,
@@ -348,30 +349,71 @@ def _solve_puzzle_with_telemetry(
         stage_times["gpu_pre"] = time.perf_counter() - t_st_g0
 
     # --- Stage 2: Unified Algebraic + Factor/BPE + Cluster Range-Tree DAG Synthesizer ---
-    if policy.run_dag_synth and puzzle.value_limit >= 40:
-        t_st = time.perf_counter()
+    # Overlapped with asynchronous Dual-T4 GPU discovery when dedicated RPC server processes exist.
+    async_gpu_ex = None
+    async_gpu_fut = None
+    if (
+        use_gpu
+        and policy.run_gpu_native
+        and policy.run_dag_synth
+        and gpu_discover_puzzle_edges is not None
+        and puzzle.value_limit >= (1 << 16)
+        and len(puzzle.targets) >= 2
+    ):
         try:
-            prog = dag_synthesizer.solve(
-                puzzle,
-                ram_gb=ram_gb,
-                _diag_out=dag_diag,
-                gpu_pre_edges=gpu_seed_edges or None,
-                sa_threads=_effective_worker_threads(sa_threads),
-                skip_internal_gpu=bool(use_gpu),
-                max_time_s=(
-                    max(2.0, policy.dag_time_budget_s * (1.35 if len(puzzle.targets) >= 16 else 1.15) * b_mult)
-                    if require_gpu else None
-                ),
-            )
-            r = verify_program(puzzle, prog)
-            if r.valid:
-                candidates.append(("dag_synthesizer+gpu" if gpu_seed_edges else "dag_synthesizer", prog))
-            else:
-                warnings.append(f"dag_synthesizer invalid on {puzzle.id}: {r.error}")
-        except Exception as e:
-            warnings.append(f"dag_synthesizer failed on {puzzle.id}: {e!r}")
-            diag_warn("orch_dag_synth", f"{puzzle.id} dag_synthesizer failed", e)
-        stage_times["dag_synth"] = time.perf_counter() - t_st
+            if has_gpu_rpc_overlap():
+                from concurrent.futures import ThreadPoolExecutor as _GpuOvExec
+                ov_s2 = max(160_000_000, min(240_000_000, int(prof_w.get("gpu_mitm2_pool", 240_000_000))))
+                async_gpu_ex = _GpuOvExec(max_workers=1)
+                async_gpu_fut = async_gpu_ex.submit(
+                    gpu_discover_puzzle_edges,
+                    puzzle,
+                    [],
+                    max_s2=ov_s2,
+                    extra_basis=audit.latent_hubs or None,
+                )
+        except Exception as e_ov_s:
+            diag_warn("orch_gpu_ov_start", f"{puzzle.id}", e_ov_s)
+            if async_gpu_ex is not None:
+                async_gpu_ex.shutdown(wait=False)
+                async_gpu_ex = None
+                async_gpu_fut = None
+
+    try:
+        if policy.run_dag_synth and puzzle.value_limit >= 40:
+            t_st = time.perf_counter()
+            try:
+                prog = dag_synthesizer.solve(
+                    puzzle,
+                    ram_gb=ram_gb,
+                    _diag_out=dag_diag,
+                    gpu_pre_edges=gpu_seed_edges or None,
+                    sa_threads=_effective_worker_threads(sa_threads),
+                    skip_internal_gpu=bool(use_gpu),
+                    max_time_s=(
+                        max(2.0, policy.dag_time_budget_s * (1.35 if len(puzzle.targets) >= 16 else 1.15) * b_mult)
+                        if require_gpu else None
+                    ),
+                )
+                r = verify_program(puzzle, prog)
+                if r.valid:
+                    candidates.append(("dag_synthesizer+gpu" if gpu_seed_edges else "dag_synthesizer", prog))
+                else:
+                    warnings.append(f"dag_synthesizer invalid on {puzzle.id}: {r.error}")
+            except Exception as e:
+                warnings.append(f"dag_synthesizer failed on {puzzle.id}: {e!r}")
+                diag_warn("orch_dag_synth", f"{puzzle.id} dag_synthesizer failed", e)
+            stage_times["dag_synth"] = time.perf_counter() - t_st
+    finally:
+        if async_gpu_fut is not None:
+            try:
+                ov_edges = async_gpu_fut.result()
+                if ov_edges:
+                    gpu_seed_edges = list(dict.fromkeys(gpu_seed_edges + list(ov_edges)))
+            except Exception as e_ov_f:
+                diag_warn("orch_gpu_ov_join", f"{puzzle.id}", e_ov_f)
+        if async_gpu_ex is not None:
+            async_gpu_ex.shutdown(wait=True)
 
     # --- Stage 2b: Value Beam + Small-Range Exact Solvers ---
     ran_dag_ok = any("dag_synthesizer" in name for name, _ in candidates)

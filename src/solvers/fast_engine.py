@@ -1174,8 +1174,8 @@ EXPORT void* fe_local_create(
     }
 
     /* Layer 2: bounded representative pairs descending by bit-length */
-    uint16_t l2_max = (cap >= 8000000U) ? 17U : 16U;
-    uint32_t per_bl_rep = (cap >= 8000000U) ? 240U : 200U;
+    uint16_t l2_max = (cap >= 16000000U) ? 18U : ((cap >= 8000000U) ? 17U : 16U);
+    uint32_t per_bl_rep = (cap >= 16000000U) ? 520U : ((cap >= 8000000U) ? 240U : 200U);
     int top_rep_bl = bl64(vl);
     int rep_hi_cap = (cap >= 8000000U) ? 60 : 52;
     if (top_rep_bl > rep_hi_cap) top_rep_bl = rep_hi_cap;
@@ -1221,9 +1221,10 @@ EXPORT void* fe_local_create(
     /* Layer 3a: extend clean <= l2_max frontier against base constants */
     uint32_t cur_n = d->n;
     if (d->n < cap && cur_n > base_end) {
-        int l3a_bl = (cap >= 8000000U) ? 50 : 48;
-        uint32_t j_lim = base_end < 650U ? base_end : 650U;
-        uint32_t max_i_span = (cap >= 8000000U) ? 220000U : 150000U;
+        int l3a_bl = (cap >= 16000000U) ? 54 : ((cap >= 8000000U) ? 50 : 48);
+        uint32_t j_lim_cap = (cap >= 16000000U) ? 1400U : 650U;
+        uint32_t j_lim = base_end < j_lim_cap ? base_end : j_lim_cap;
+        uint32_t max_i_span = (cap >= 16000000U) ? 450000U : ((cap >= 8000000U) ? 220000U : 150000U);
         uint32_t i_step = (cur_n - base_end) > max_i_span ? ((cur_n - base_end) / max_i_span) : 1U;
         for (uint32_t i = base_end; i < cur_n && d->n < cap; i += i_step) {
             uint64_t a = d->vals[i];

@@ -4784,8 +4784,8 @@ EXPORT void* fe_local_create(
     }
 
     /* Layer 2: bounded representative pairs descending by bit-length */
-    uint16_t l2_max = (cap >= 8000000U) ? 17U : 16U;
-    uint32_t per_bl_rep = (cap >= 8000000U) ? 240U : 200U;
+    uint16_t l2_max = (cap >= 16000000U) ? 18U : ((cap >= 8000000U) ? 17U : 16U);
+    uint32_t per_bl_rep = (cap >= 16000000U) ? 520U : ((cap >= 8000000U) ? 240U : 200U);
     int top_rep_bl = bl64(vl);
     int rep_hi_cap = (cap >= 8000000U) ? 60 : 52;
     if (top_rep_bl > rep_hi_cap) top_rep_bl = rep_hi_cap;
@@ -4831,9 +4831,10 @@ EXPORT void* fe_local_create(
     /* Layer 3a: extend clean <= l2_max frontier against base constants */
     uint32_t cur_n = d->n;
     if (d->n < cap && cur_n > base_end) {
-        int l3a_bl = (cap >= 8000000U) ? 50 : 48;
-        uint32_t j_lim = base_end < 650U ? base_end : 650U;
-        uint32_t max_i_span = (cap >= 8000000U) ? 220000U : 150000U;
+        int l3a_bl = (cap >= 16000000U) ? 54 : ((cap >= 8000000U) ? 50 : 48);
+        uint32_t j_lim_cap = (cap >= 16000000U) ? 1400U : 650U;
+        uint32_t j_lim = base_end < j_lim_cap ? base_end : j_lim_cap;
+        uint32_t max_i_span = (cap >= 16000000U) ? 450000U : ((cap >= 8000000U) ? 220000U : 150000U);
         uint32_t i_step = (cur_n - base_end) > max_i_span ? ((cur_n - base_end) / max_i_span) : 1U;
         for (uint32_t i = base_end; i < cur_n && d->n < cap; i += i_step) {
             uint64_t a = d->vals[i];
@@ -14972,6 +14973,11 @@ int setwalk_optimize_dag(
                     if (a > c) alts.push_back({a - c, 1, a, c, 0, a - c, b});
                     if (b > c) alts.push_back({b - c, 1, b, c, 0, b - c, a});
                 }
+                // c - (a + b) -> (c - a) - b, (c - b) - a
+                if (X.op == 0 && W.op == 1 && side == 1) {
+                    if (c > a && (c - a) > b) alts.push_back({c - a, 1, c, a, 1, c - a, b});
+                    if (c > b && (c - b) > a) alts.push_back({c - b, 1, c, b, 1, c - b, a});
+                }
                 // (a - b) + c -> (a+c)-b, a-(b-c), (c-b)+a
                 if (X.op == 1 && W.op == 0) {
                     uint64_t u1 = apply_u64(0, a, c, vl); if (u1 && u1 > b) alts.push_back({u1, 0, a, c, 1, u1, b});
@@ -14982,6 +14988,11 @@ int setwalk_optimize_dag(
                 if (X.op == 1 && W.op == 1 && side == 0 && a > c) {
                     uint64_t u1 = a - c; if (u1 > b) alts.push_back({u1, 1, a, c, 1, u1, b});
                 }
+                // c - (a - b) -> (c + b) - a, (c - a) + b
+                if (X.op == 1 && W.op == 1 && side == 1) {
+                    uint64_t u1 = apply_u64(0, c, b, vl); if (u1 && u1 > a) alts.push_back({u1, 0, c, b, 1, u1, a});
+                    if (c > a && apply_u64(0, c - a, b, vl) == W.val) alts.push_back({c - a, 1, c, a, 0, c - a, b});
+                }
                 // (a * b) * c -> (a*c)*b, (b*c)*a
                 if (X.op == 2 && W.op == 2) {
                     uint64_t u1 = apply_u64(2, a, c, vl); if (u1) alts.push_back({u1, 2, a, c, 2, u1, b});
@@ -14991,6 +15002,16 @@ int setwalk_optimize_dag(
                 if (X.op == 2 && W.op == 3 && side == 0 && c > 0) {
                     if (a % c == 0) alts.push_back({a / c, 3, a, c, 2, a / c, b});
                     if (b % c == 0) alts.push_back({b / c, 3, b, c, 2, b / c, a});
+                }
+                // (a / b) * c -> (a * c) / b
+                if (X.op == 3 && W.op == 2 && b > 1ULL) {
+                    uint64_t u1 = apply_u64(2, a, c, vl);
+                    if (u1 && (u1 % b) == 0ULL && (u1 / b) == W.val) alts.push_back({u1, 2, a, c, 3, u1, b});
+                }
+                // (a / b) / c -> a / (b * c)
+                if (X.op == 3 && W.op == 3 && side == 0 && c > 1ULL) {
+                    uint64_t u1 = apply_u64(2, b, c, vl);
+                    if (u1 > 1ULL && (a % u1) == 0ULL && (a / u1) == W.val) alts.push_back({u1, 2, b, c, 3, a, u1});
                 }
                 for (const auto& al : alts) {
                     int rc = st.pos_map.find(cv);
@@ -15029,6 +15050,115 @@ int setwalk_optimize_dag(
                                 st = std::move(cand); alg_gain = true; break;
                             }
                         }
+                    }
+                }
+            }
+            // Distributive sibling factoring: (k * ox) +- (k * oy) -> k * (ox +- oy)
+            if (!alg_gain && (W.op == 0 || W.op == 1) && ia >= 0 && ib >= 0) {
+                const auto& XA = st.ops[ia];
+                const auto& XB = st.ops[ib];
+                if (XA.op == 2 && XB.op == 2) {
+                    const uint64_t pa_k[2] = {XA.a_val, XA.b_val};
+                    const uint64_t pa_o[2] = {XA.b_val, XA.a_val};
+                    const uint64_t pb_k[2] = {XB.a_val, XB.b_val};
+                    const uint64_t pb_o[2] = {XB.b_val, XB.a_val};
+                    for (int si = 0; si < 2 && !alg_gain; ++si) {
+                        for (int sj = 0; sj < 2 && !alg_gain; ++sj) {
+                            if (pa_k[si] != pb_k[sj]) continue;
+                            uint64_t k_sh = pa_k[si];
+                            uint64_t ox = pa_o[si], oy = pb_o[sj];
+                            uint64_t kc = (W.op == 0) ? apply_u64(0, ox, oy, vl) : ((ox > oy) ? (ox - oy) : 0ULL);
+                            if (kc == 0ULL || apply_u64(2, k_sh, kc, vl) != W.val) continue;
+                            int rkc = st.pos_map.find(kc);
+                            if ((rkc == -2) || (rkc >= 0 && rkc < wi)) {
+                                DAGState cand = st;
+                                cand.ops[wi] = DAGState::Entry{W.val, k_sh, kc, 2};
+                                if (cand.prune_and_topo() && cand.ops.size() < st.ops.size()) {
+                                    st = std::move(cand); alg_gain = true;
+                                }
+                            } else if (rkc == -1 && outdeg[ia] == 1 && outdeg[ib] == 1 &&
+                                       tgt_set.find(XA.val) == -1 && tgt_set.find(XB.val) == -1) {
+                                int ro1 = st.pos_map.find(ox), ro2 = st.pos_map.find(oy), rk_p = st.pos_map.find(k_sh);
+                                int rep_i = (ia > ib) ? ia : ib;
+                                if (ro1 < rep_i && ro2 < rep_i && rk_p < wi) {
+                                    DAGState cand = st;
+                                    cand.ops[rep_i] = DAGState::Entry{kc, ox, oy, W.op};
+                                    cand.ops[wi] = DAGState::Entry{W.val, k_sh, kc, 2};
+                                    if (cand.prune_and_topo() && cand.ops.size() < st.ops.size()) {
+                                        st = std::move(cand); alg_gain = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Negative-trunk bypass audit: try deleting shared 2-consumer cones via independent 1-op rewires
+        if (!alg_gain && sw_elapsed_s(t0) < lim) {
+            for (int hi = 0; hi < M && !alg_gain; ++hi) {
+                if (outdeg[hi] != 2 || tgt_set.find(st.ops[hi].val) != -1) continue;
+                int csz = st.cone_size_at(hi, outdeg, tgt_set);
+                if (csz < 2) continue;
+                uint64_t hv = st.ops[hi].val;
+                int cu[2] = {-1, -1}, cn = 0;
+                for (int ci = hi + 1; ci < M; ++ci) {
+                    if (st.ops[ci].a_val == hv || st.ops[ci].b_val == hv) {
+                        if (cn < 2) cu[cn] = ci;
+                        cn++;
+                    }
+                }
+                if (cn != 2 || cu[0] < 0 || cu[1] < 0) continue;
+                // Mark hi's private cone + hi as excluded from bypass lookups
+                std::vector<uint8_t> excl(M, 0);
+                std::vector<int> q_ex = {hi};
+                excl[hi] = 1;
+                while (!q_ex.empty()) {
+                    int u = q_ex.back(); q_ex.pop_back();
+                    int pa_i = st.pos_map.find(st.ops[u].a_val);
+                    int pb_i = st.pos_map.find(st.ops[u].b_val);
+                    if (pa_i >= 0 && !excl[pa_i] && outdeg[pa_i] == 1 && tgt_set.find(st.ops[pa_i].val) == -1) {
+                        excl[pa_i] = 1; q_ex.push_back(pa_i);
+                    }
+                    if (pb_i >= 0 && !excl[pb_i] && outdeg[pb_i] == 1 && tgt_set.find(st.ops[pb_i].val) == -1) {
+                        excl[pb_i] = 1; q_ex.push_back(pb_i);
+                    }
+                }
+                DAGState::Entry alt_e[2];
+                bool ok2 = true;
+                for (int ui = 0; ui < 2; ++ui) {
+                    int ci = cu[ui];
+                    uint64_t tv = st.ops[ci].val;
+                    bool found_u = false;
+                    auto is_ok_b = [&](uint64_t need, int max_idx) -> bool {
+                        if (need == 0 || need == hv || need == tv) return false;
+                        int p = st.pos_map.find(need);
+                        return (p == -2) || (p >= 0 && p < max_idx && !excl[p]);
+                    };
+                    for (int ai = -((int)st.seeds.size()); ai < ci && !found_u; ++ai) {
+                        if (ai >= 0 && excl[ai]) continue;
+                        uint64_t av = (ai < 0) ? st.seeds[(size_t)(-1 - ai)] : st.ops[ai].val;
+                        if (av == 0 || av == hv || av == tv) continue;
+                        if (tv > av && is_ok_b(tv - av, ci)) {
+                            alt_e[ui] = {tv, av, tv - av, 0}; found_u = true;
+                        } else if (av > tv && is_ok_b(av - tv, ci)) {
+                            alt_e[ui] = {tv, av, av - tv, 1}; found_u = true;
+                        } else if (tv + av <= vl && is_ok_b(tv + av, ci)) {
+                            alt_e[ui] = {tv, tv + av, av, 1}; found_u = true;
+                        } else if (av > 1 && (tv % av) == 0 && is_ok_b(tv / av, ci)) {
+                            alt_e[ui] = {tv, av, tv / av, 2}; found_u = true;
+                        } else if (tv <= vl / av && av > 1 && is_ok_b(tv * av, ci)) {
+                            alt_e[ui] = {tv, tv * av, av, 3}; found_u = true;
+                        }
+                    }
+                    if (!found_u) { ok2 = false; break; }
+                }
+                if (ok2) {
+                    DAGState cand = st;
+                    cand.ops[cu[0]] = alt_e[0];
+                    cand.ops[cu[1]] = alt_e[1];
+                    if (cand.prune_and_topo() && cand.ops.size() < st.ops.size()) {
+                        st = std::move(cand); alg_gain = true;
                     }
                 }
             }
@@ -15435,6 +15565,11 @@ def is_gpu_pair_idle() -> bool:
         except Exception:
             return False
     return bool(_GPU_MULTI_ACTIVE)
+
+
+def has_gpu_rpc_overlap() -> bool:
+    """Return True when dedicated external GPU RPC server processes handle GPU requests."""
+    return _GPU_RPC_CLIENT is not None and not _GPU_SERVER_LOCAL
 
 
 def _select_gpu_device(n_devs: int) -> int:
@@ -16039,12 +16174,13 @@ __device__ __forceinline__ unsigned long long pack_rem_cand(
 ) {
     unsigned int bl = u64_bitlen(rem);
     unsigned int bl_c = (bl > 63U) ? 63U : bl;
-    unsigned int top4 = (bl <= 5U) ? (unsigned int)(rem & 0xFU)
-                                   : (unsigned int)((rem >> (bl - 5U)) & 0xFU);
     unsigned int bc_c = (b_cost > 31U) ? 31U : b_cost;
-    return (((unsigned long long)(bl_c & 0x3FU)) << 58)
-         | (((unsigned long long)(top4 & 0xFU)) << 54)
-         | (((unsigned long long)(bc_c & 0x1FU)) << 49)
+    unsigned int est_tot = bc_c + ((bl_c + 2U) >> 2);
+    if (est_tot > 63U) est_tot = 63U;
+    unsigned int bc_tie = (bc_c > 7U) ? 7U : bc_c;
+    return (((unsigned long long)(est_tot & 0x3FU)) << 58)
+         | (((unsigned long long)(bl_c & 0x3FU)) << 52)
+         | (((unsigned long long)(bc_tie & 7U)) << 49)
          | (((unsigned long long)(qi & 0xFFFFU)) << 33)
          | (((unsigned long long)(yi & 0x1FFFFFFU)) << 8)
          | (((unsigned long long)((off + 64) & 0x7F)) << 1)
@@ -16741,7 +16877,9 @@ void k_mitm_near_sum(
             if (bl <= max_rem_bits && bl + 8U <= q_bl && (bc + cx + 3U) < 40U) {
                 unsigned int sgn = (qv > x) ? 0U : 1U;
                 unsigned int sc = bc + cx + 1U;
-                unsigned long long rpk = (((unsigned long long)(bl & 0x3FU)) << 58)
+                unsigned int rank_n = sc + ((bl + 2U) >> 2);
+                if (rank_n > 63U) rank_n = 63U;
+                unsigned long long rpk = (((unsigned long long)(rank_n & 0x3FU)) << 58)
                                        | (((unsigned long long)(qi & 0xFFFFU)) << 42)
                                        | (((unsigned long long)((unsigned int)idx & 0xFFFFFFFU)) << 14)
                                        | (((unsigned long long)(sc & 0x3FU)) << 8)
@@ -18741,7 +18879,28 @@ def _gpu_probe_queries(
                             sel_yis = [h[2] for h in hub_yis[:128] if h[2] < n_y]
                             if sel_yis:
                                 hub_vals_h = [int(v) for v in cp.asnumpy(y_arr[cp.asarray(np.array(sel_yis, dtype=np.int64))])]
-                                _reconstruct_batch(hub_vals_h)
+                                res_q_parts: list[int] = list(hub_vals_h)
+                                res_bridge_cands: list[tuple[int, int, int, int, str]] = []
+                                for hv in hub_vals_h[:48]:
+                                    if hv <= 15:
+                                        continue
+                                    for tv_h in tp_t_list:
+                                        if tv_h <= hv:
+                                            continue
+                                        qh, rh = divmod(tv_h, hv)
+                                        if rh == 0:
+                                            res_bridge_cands.append((tv_h, hv, qh, 0, "+"))
+                                            res_q_parts.append(qh)
+                                        else:
+                                            if qh >= 1:
+                                                res_bridge_cands.append((tv_h, hv, qh, rh, "+"))
+                                                res_q_parts.append(qh)
+                                                res_q_parts.append(rh)
+                                            if (qh + 1) * hv <= vl:
+                                                res_bridge_cands.append((tv_h, hv, qh + 1, hv - rh, "-"))
+                                                res_q_parts.append(qh + 1)
+                                                res_q_parts.append(hv - rh)
+                                _reconstruct_batch(res_q_parts)
                                 for hv in hub_vals_h:
                                     rh = memo_val_recs.get(hv)
                                     if rh is not None:
@@ -18750,6 +18909,37 @@ def _gpu_probe_queries(
                                             for st in rh:
                                                 if apply_op(st[0], st[1], st[2], vl) == st[3]:
                                                     out_tpair_edges.append(st)
+                                for tv_h, hv, qv, rem_v, op_sgn in res_bridge_cands:
+                                    r_h = memo_val_recs.get(hv)
+                                    r_q = [] if qv == 1 else memo_val_recs.get(qv)
+                                    r_r = [] if rem_v == 0 else memo_val_recs.get(rem_v)
+                                    if r_h is None or r_q is None or r_r is None:
+                                        continue
+                                    prod_h = hv * qv
+                                    if prod_h <= 0 or prod_h > vl:
+                                        continue
+                                    b_seq: list[tuple[str, int, int, int]] = []
+                                    seen_b = set(s0_set)
+                                    for st in r_h + r_q + r_r:
+                                        if st[3] not in seen_b:
+                                            seen_b.add(st[3])
+                                            b_seq.append(st)
+                                    if qv > 1 and prod_h not in seen_b:
+                                        b_seq.append(("*", hv, qv, prod_h))
+                                        seen_b.add(prod_h)
+                                    if rem_v > 0 and tv_h not in seen_b:
+                                        b_seq.append((op_sgn, prod_h, rem_v, tv_h))
+                                        seen_b.add(tv_h)
+                                    if tv_h in seen_b and b_seq and all(apply_op(st[0], st[1], st[2], vl) == st[3] for st in b_seq):
+                                        avail_b = set(s0_set)
+                                        if all((st[1] in avail_b and st[2] in avail_b and (avail_b.add(st[3]) or True)) for st in b_seq):
+                                            prev_r = results.get(tv_h)
+                                            if prev_r is None or len(b_seq) < prev_r[0]:
+                                                results[tv_h] = (len(b_seq), b_seq)
+                                            if out_topk is not None:
+                                                out_topk.setdefault(tv_h, []).append((len(b_seq), b_seq))
+                                            if out_tpair_edges is not None:
+                                                out_tpair_edges.extend(b_seq)
                             del tp_vals_res_g, top_hubs_g
                         if len(tp_t_list) >= 2 and tp_mults:
                             n_tp = len(tp_t_list)
@@ -19190,21 +19380,29 @@ def _gpu_probe_queries(
                                 if not prio_hq:
                                     prio_hq = [cq for cq in target_queries if 0 < cq[0] <= vl]
                                 prio_hq.sort(key=lambda cq: (-int(cq[1]), -cq[0].bit_length()))
-                                n_lanes_max = 1 if vl >= (1 << 61) else (4 if vl >= (1 << 60) else 16)
-                                max_hb_tot = (min(64, n_lanes_max * 2) if n_lanes_max >= 16 else (n_lanes_max * 4 if n_lanes_max >= 4 else 6))
+                                n_lanes_max = 1 if vl >= (1 << 61) else (8 if vl >= (1 << 60) else 16)
+                                max_hb_tot = (min(64, max(32, len(prio_hq))) if n_lanes_max >= 8 else 8)
                                 hb_tgts_all = [cq[0] for cq in prio_hq[:max_hb_tot]]
                                 hb_gates = {cq[0]: int(cq[1]) for cq in prio_hq[:max_hb_tot]}
                                 hb_m_cands: list[int] = [int(v) for v in s0 if 2 <= v <= 100_000]
                                 hb_m_cands.extend([int(v) for v in s0 if v > 100_000][:256])
                                 if tpair_targets:
-                                    hb_m_cands.extend(sorted(int(t) for t in tpair_targets if 2 <= int(t) <= min(vl, 1_000_000))[:64])
-                                if len(hb_m_cands) < 1024:
-                                    cheap_pool_idx = cp.where((cost_gpu <= 4) & (pool_gpu >= 2) & (pool_gpu <= 1_000_000))[0][:1024]
-                                    if len(cheap_pool_idx) > 0:
-                                        hb_m_cands.extend(int(v) for v in cp.asnumpy(pool_gpu[cheap_pool_idx]))
-                                    if len(hb_m_cands) < 256 and n_y > 0:
-                                        hb_m_cands.extend(int(v) for v in cp.asnumpy(y_arr[:256]) if 2 <= int(v) <= 1_000_000)
-                                hb_m_uniq = sorted({v for v in hb_m_cands if 2 <= v <= vl})[:1024]
+                                    hb_m_cands.extend(sorted(int(t) for t in tpair_targets if 2 <= int(t) <= min(vl, 1 << 32))[:64])
+                                lo_hb_idx = cp.where((cost_gpu <= 4) & (pool_gpu >= 2) & (pool_gpu <= 1_000_000))[0]
+                                if len(lo_hb_idx) > 0:
+                                    st_lo_h = max(1, int(len(lo_hb_idx)) // 1800)
+                                    hb_m_cands.extend(int(v) for v in cp.asnumpy(pool_gpu[lo_hb_idx[::st_lo_h][:1800]]))
+                                del lo_hb_idx
+                                hi_lim_hb = min(vl, 1 << 32)
+                                if hi_lim_hb > 1_000_000:
+                                    hi_hb_idx = cp.where((cost_gpu <= 5) & (pool_gpu > 1_000_000) & (pool_gpu <= hi_lim_hb))[0]
+                                    if len(hi_hb_idx) > 0:
+                                        st_hi_h = max(1, int(len(hi_hb_idx)) // 1800)
+                                        hb_m_cands.extend(int(v) for v in cp.asnumpy(pool_gpu[hi_hb_idx[::st_hi_h][:1800]]))
+                                    del hi_hb_idx
+                                if len(hb_m_cands) < 512 and n_y > 0:
+                                    hb_m_cands.extend(int(v) for v in cp.asnumpy(y_arr[:1024]) if 2 <= int(v) <= hi_lim_hb)
+                                hb_m_uniq = sorted({v for v in hb_m_cands if 2 <= v <= vl})[:3584]
                                 if hb_tgts_all and hb_m_uniq:
                                     hm_np = np.array(hb_m_uniq, dtype=np.uint64)
                                     hm_pos = cp.clip(cp.searchsorted(pool_gpu, cp.asarray(hm_np)), 0, n_pool - 1)
@@ -19267,8 +19465,8 @@ def _gpu_probe_queries(
                                             del hb_t_g
                                             n_d1 = min(int(b_cnt_g.item()), max_b)
                                             if n_d1 > 0 and max_b > n_d1 + 1024:
-                                                n_m2 = min(n_hm, 420 if max_b >= 8_000_000 else 320)
-                                                d1_lim = min(n_d1, 48_000 if max_b >= 8_000_000 else 32_000)
+                                                n_m2 = min(n_hm, 960 if max_b >= 8_000_000 else 512)
+                                                d1_lim = min(n_d1, 160_000 if max_b >= 8_000_000 else 64_000)
                                                 tot_d2 = d1_lim * n_m2
                                                 k_bd2(
                                                     ((tot_d2 + blk - 1) // blk,), (blk,),
@@ -20726,7 +20924,7 @@ def gpu_discover_puzzle_edges(
     if not queries:
         return []
 
-    use_y = 98_304 if max_s2 >= 180_000_000 else (65_536 if max_s2 >= 90_000_000 else 32_768)
+    use_y = 131_072 if max_s2 >= 220_000_000 else (98_304 if max_s2 >= 180_000_000 else (65_536 if max_s2 >= 90_000_000 else 32_768))
     use_rad = 14 if max_s2 >= 180_000_000 else (10 if max_s2 >= 90_000_000 else 8)
     topk_hits: dict[int, list[tuple[int, list[tuple[str, int, int, int]]]]] = {}
     tpair_edges: list[tuple[str, int, int, int]] = []
@@ -30222,6 +30420,7 @@ from typing import Optional
 # [bundled-cont]     gpu_discover_puzzle_edges,
 # [bundled-cont]     gpu_native_solve_puzzle,
 # [bundled-cont]     has_gpu_mitm,
+# [bundled-cont]     has_gpu_rpc_overlap,
 # [bundled-cont]     is_gpu_pair_idle,
 # [bundled-cont]     set_gpu_multi_active,
 # [bundled-cont]     set_gpu_worker_slot,
@@ -30519,30 +30718,71 @@ def _solve_puzzle_with_telemetry(
         stage_times["gpu_pre"] = time.perf_counter() - t_st_g0
 
     # --- Stage 2: Unified Algebraic + Factor/BPE + Cluster Range-Tree DAG Synthesizer ---
-    if policy.run_dag_synth and puzzle.value_limit >= 40:
-        t_st = time.perf_counter()
+    # Overlapped with asynchronous Dual-T4 GPU discovery when dedicated RPC server processes exist.
+    async_gpu_ex = None
+    async_gpu_fut = None
+    if (
+        use_gpu
+        and policy.run_gpu_native
+        and policy.run_dag_synth
+        and gpu_discover_puzzle_edges is not None
+        and puzzle.value_limit >= (1 << 16)
+        and len(puzzle.targets) >= 2
+    ):
         try:
-            prog = dag_synthesizer.solve(
-                puzzle,
-                ram_gb=ram_gb,
-                _diag_out=dag_diag,
-                gpu_pre_edges=gpu_seed_edges or None,
-                sa_threads=_effective_worker_threads(sa_threads),
-                skip_internal_gpu=bool(use_gpu),
-                max_time_s=(
-                    max(2.0, policy.dag_time_budget_s * (1.35 if len(puzzle.targets) >= 16 else 1.15) * b_mult)
-                    if require_gpu else None
-                ),
-            )
-            r = verify_program(puzzle, prog)
-            if r.valid:
-                candidates.append(("dag_synthesizer+gpu" if gpu_seed_edges else "dag_synthesizer", prog))
-            else:
-                warnings.append(f"dag_synthesizer invalid on {puzzle.id}: {r.error}")
-        except Exception as e:
-            warnings.append(f"dag_synthesizer failed on {puzzle.id}: {e!r}")
-            diag_warn("orch_dag_synth", f"{puzzle.id} dag_synthesizer failed", e)
-        stage_times["dag_synth"] = time.perf_counter() - t_st
+            if has_gpu_rpc_overlap():
+                from concurrent.futures import ThreadPoolExecutor as _GpuOvExec
+                ov_s2 = max(160_000_000, min(240_000_000, int(prof_w.get("gpu_mitm2_pool", 240_000_000))))
+                async_gpu_ex = _GpuOvExec(max_workers=1)
+                async_gpu_fut = async_gpu_ex.submit(
+                    gpu_discover_puzzle_edges,
+                    puzzle,
+                    [],
+                    max_s2=ov_s2,
+                    extra_basis=audit.latent_hubs or None,
+                )
+        except Exception as e_ov_s:
+            diag_warn("orch_gpu_ov_start", f"{puzzle.id}", e_ov_s)
+            if async_gpu_ex is not None:
+                async_gpu_ex.shutdown(wait=False)
+                async_gpu_ex = None
+                async_gpu_fut = None
+
+    try:
+        if policy.run_dag_synth and puzzle.value_limit >= 40:
+            t_st = time.perf_counter()
+            try:
+                prog = dag_synthesizer.solve(
+                    puzzle,
+                    ram_gb=ram_gb,
+                    _diag_out=dag_diag,
+                    gpu_pre_edges=gpu_seed_edges or None,
+                    sa_threads=_effective_worker_threads(sa_threads),
+                    skip_internal_gpu=bool(use_gpu),
+                    max_time_s=(
+                        max(2.0, policy.dag_time_budget_s * (1.35 if len(puzzle.targets) >= 16 else 1.15) * b_mult)
+                        if require_gpu else None
+                    ),
+                )
+                r = verify_program(puzzle, prog)
+                if r.valid:
+                    candidates.append(("dag_synthesizer+gpu" if gpu_seed_edges else "dag_synthesizer", prog))
+                else:
+                    warnings.append(f"dag_synthesizer invalid on {puzzle.id}: {r.error}")
+            except Exception as e:
+                warnings.append(f"dag_synthesizer failed on {puzzle.id}: {e!r}")
+                diag_warn("orch_dag_synth", f"{puzzle.id} dag_synthesizer failed", e)
+            stage_times["dag_synth"] = time.perf_counter() - t_st
+    finally:
+        if async_gpu_fut is not None:
+            try:
+                ov_edges = async_gpu_fut.result()
+                if ov_edges:
+                    gpu_seed_edges = list(dict.fromkeys(gpu_seed_edges + list(ov_edges)))
+            except Exception as e_ov_f:
+                diag_warn("orch_gpu_ov_join", f"{puzzle.id}", e_ov_f)
+        if async_gpu_ex is not None:
+            async_gpu_ex.shutdown(wait=True)
 
     # --- Stage 2b: Value Beam + Small-Range Exact Solvers ---
     ran_dag_ok = any("dag_synthesizer" in name for name, _ in candidates)

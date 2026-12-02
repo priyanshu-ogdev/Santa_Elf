@@ -573,6 +573,11 @@ int setwalk_optimize_dag(
                     if (a > c) alts.push_back({a - c, 1, a, c, 0, a - c, b});
                     if (b > c) alts.push_back({b - c, 1, b, c, 0, b - c, a});
                 }
+                // c - (a + b) -> (c - a) - b, (c - b) - a
+                if (X.op == 0 && W.op == 1 && side == 1) {
+                    if (c > a && (c - a) > b) alts.push_back({c - a, 1, c, a, 1, c - a, b});
+                    if (c > b && (c - b) > a) alts.push_back({c - b, 1, c, b, 1, c - b, a});
+                }
                 // (a - b) + c -> (a+c)-b, a-(b-c), (c-b)+a
                 if (X.op == 1 && W.op == 0) {
                     uint64_t u1 = apply_u64(0, a, c, vl); if (u1 && u1 > b) alts.push_back({u1, 0, a, c, 1, u1, b});
@@ -583,6 +588,11 @@ int setwalk_optimize_dag(
                 if (X.op == 1 && W.op == 1 && side == 0 && a > c) {
                     uint64_t u1 = a - c; if (u1 > b) alts.push_back({u1, 1, a, c, 1, u1, b});
                 }
+                // c - (a - b) -> (c + b) - a, (c - a) + b
+                if (X.op == 1 && W.op == 1 && side == 1) {
+                    uint64_t u1 = apply_u64(0, c, b, vl); if (u1 && u1 > a) alts.push_back({u1, 0, c, b, 1, u1, a});
+                    if (c > a && apply_u64(0, c - a, b, vl) == W.val) alts.push_back({c - a, 1, c, a, 0, c - a, b});
+                }
                 // (a * b) * c -> (a*c)*b, (b*c)*a
                 if (X.op == 2 && W.op == 2) {
                     uint64_t u1 = apply_u64(2, a, c, vl); if (u1) alts.push_back({u1, 2, a, c, 2, u1, b});
@@ -592,6 +602,16 @@ int setwalk_optimize_dag(
                 if (X.op == 2 && W.op == 3 && side == 0 && c > 0) {
                     if (a % c == 0) alts.push_back({a / c, 3, a, c, 2, a / c, b});
                     if (b % c == 0) alts.push_back({b / c, 3, b, c, 2, b / c, a});
+                }
+                // (a / b) * c -> (a * c) / b
+                if (X.op == 3 && W.op == 2 && b > 1ULL) {
+                    uint64_t u1 = apply_u64(2, a, c, vl);
+                    if (u1 && (u1 % b) == 0ULL && (u1 / b) == W.val) alts.push_back({u1, 2, a, c, 3, u1, b});
+                }
+                // (a / b) / c -> a / (b * c)
+                if (X.op == 3 && W.op == 3 && side == 0 && c > 1ULL) {
+                    uint64_t u1 = apply_u64(2, b, c, vl);
+                    if (u1 > 1ULL && (a % u1) == 0ULL && (a / u1) == W.val) alts.push_back({u1, 2, b, c, 3, a, u1});
                 }
                 for (const auto& al : alts) {
                     int rc = st.pos_map.find(cv);
@@ -630,6 +650,115 @@ int setwalk_optimize_dag(
                                 st = std::move(cand); alg_gain = true; break;
                             }
                         }
+                    }
+                }
+            }
+            // Distributive sibling factoring: (k * ox) +- (k * oy) -> k * (ox +- oy)
+            if (!alg_gain && (W.op == 0 || W.op == 1) && ia >= 0 && ib >= 0) {
+                const auto& XA = st.ops[ia];
+                const auto& XB = st.ops[ib];
+                if (XA.op == 2 && XB.op == 2) {
+                    const uint64_t pa_k[2] = {XA.a_val, XA.b_val};
+                    const uint64_t pa_o[2] = {XA.b_val, XA.a_val};
+                    const uint64_t pb_k[2] = {XB.a_val, XB.b_val};
+                    const uint64_t pb_o[2] = {XB.b_val, XB.a_val};
+                    for (int si = 0; si < 2 && !alg_gain; ++si) {
+                        for (int sj = 0; sj < 2 && !alg_gain; ++sj) {
+                            if (pa_k[si] != pb_k[sj]) continue;
+                            uint64_t k_sh = pa_k[si];
+                            uint64_t ox = pa_o[si], oy = pb_o[sj];
+                            uint64_t kc = (W.op == 0) ? apply_u64(0, ox, oy, vl) : ((ox > oy) ? (ox - oy) : 0ULL);
+                            if (kc == 0ULL || apply_u64(2, k_sh, kc, vl) != W.val) continue;
+                            int rkc = st.pos_map.find(kc);
+                            if ((rkc == -2) || (rkc >= 0 && rkc < wi)) {
+                                DAGState cand = st;
+                                cand.ops[wi] = DAGState::Entry{W.val, k_sh, kc, 2};
+                                if (cand.prune_and_topo() && cand.ops.size() < st.ops.size()) {
+                                    st = std::move(cand); alg_gain = true;
+                                }
+                            } else if (rkc == -1 && outdeg[ia] == 1 && outdeg[ib] == 1 &&
+                                       tgt_set.find(XA.val) == -1 && tgt_set.find(XB.val) == -1) {
+                                int ro1 = st.pos_map.find(ox), ro2 = st.pos_map.find(oy), rk_p = st.pos_map.find(k_sh);
+                                int rep_i = (ia > ib) ? ia : ib;
+                                if (ro1 < rep_i && ro2 < rep_i && rk_p < wi) {
+                                    DAGState cand = st;
+                                    cand.ops[rep_i] = DAGState::Entry{kc, ox, oy, W.op};
+                                    cand.ops[wi] = DAGState::Entry{W.val, k_sh, kc, 2};
+                                    if (cand.prune_and_topo() && cand.ops.size() < st.ops.size()) {
+                                        st = std::move(cand); alg_gain = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Negative-trunk bypass audit: try deleting shared 2-consumer cones via independent 1-op rewires
+        if (!alg_gain && sw_elapsed_s(t0) < lim) {
+            for (int hi = 0; hi < M && !alg_gain; ++hi) {
+                if (outdeg[hi] != 2 || tgt_set.find(st.ops[hi].val) != -1) continue;
+                int csz = st.cone_size_at(hi, outdeg, tgt_set);
+                if (csz < 2) continue;
+                uint64_t hv = st.ops[hi].val;
+                int cu[2] = {-1, -1}, cn = 0;
+                for (int ci = hi + 1; ci < M; ++ci) {
+                    if (st.ops[ci].a_val == hv || st.ops[ci].b_val == hv) {
+                        if (cn < 2) cu[cn] = ci;
+                        cn++;
+                    }
+                }
+                if (cn != 2 || cu[0] < 0 || cu[1] < 0) continue;
+                // Mark hi's private cone + hi as excluded from bypass lookups
+                std::vector<uint8_t> excl(M, 0);
+                std::vector<int> q_ex = {hi};
+                excl[hi] = 1;
+                while (!q_ex.empty()) {
+                    int u = q_ex.back(); q_ex.pop_back();
+                    int pa_i = st.pos_map.find(st.ops[u].a_val);
+                    int pb_i = st.pos_map.find(st.ops[u].b_val);
+                    if (pa_i >= 0 && !excl[pa_i] && outdeg[pa_i] == 1 && tgt_set.find(st.ops[pa_i].val) == -1) {
+                        excl[pa_i] = 1; q_ex.push_back(pa_i);
+                    }
+                    if (pb_i >= 0 && !excl[pb_i] && outdeg[pb_i] == 1 && tgt_set.find(st.ops[pb_i].val) == -1) {
+                        excl[pb_i] = 1; q_ex.push_back(pb_i);
+                    }
+                }
+                DAGState::Entry alt_e[2];
+                bool ok2 = true;
+                for (int ui = 0; ui < 2; ++ui) {
+                    int ci = cu[ui];
+                    uint64_t tv = st.ops[ci].val;
+                    bool found_u = false;
+                    auto is_ok_b = [&](uint64_t need, int max_idx) -> bool {
+                        if (need == 0 || need == hv || need == tv) return false;
+                        int p = st.pos_map.find(need);
+                        return (p == -2) || (p >= 0 && p < max_idx && !excl[p]);
+                    };
+                    for (int ai = -((int)st.seeds.size()); ai < ci && !found_u; ++ai) {
+                        if (ai >= 0 && excl[ai]) continue;
+                        uint64_t av = (ai < 0) ? st.seeds[(size_t)(-1 - ai)] : st.ops[ai].val;
+                        if (av == 0 || av == hv || av == tv) continue;
+                        if (tv > av && is_ok_b(tv - av, ci)) {
+                            alt_e[ui] = {tv, av, tv - av, 0}; found_u = true;
+                        } else if (av > tv && is_ok_b(av - tv, ci)) {
+                            alt_e[ui] = {tv, av, av - tv, 1}; found_u = true;
+                        } else if (tv + av <= vl && is_ok_b(tv + av, ci)) {
+                            alt_e[ui] = {tv, tv + av, av, 1}; found_u = true;
+                        } else if (av > 1 && (tv % av) == 0 && is_ok_b(tv / av, ci)) {
+                            alt_e[ui] = {tv, av, tv / av, 2}; found_u = true;
+                        } else if (tv <= vl / av && av > 1 && is_ok_b(tv * av, ci)) {
+                            alt_e[ui] = {tv, tv * av, av, 3}; found_u = true;
+                        }
+                    }
+                    if (!found_u) { ok2 = false; break; }
+                }
+                if (ok2) {
+                    DAGState cand = st;
+                    cand.ops[cu[0]] = alt_e[0];
+                    cand.ops[cu[1]] = alt_e[1];
+                    if (cand.prune_and_topo() && cand.ops.size() < st.ops.size()) {
+                        st = std::move(cand); alg_gain = true;
                     }
                 }
             }

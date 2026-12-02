@@ -3484,6 +3484,175 @@ def test_hardware_extreme_unlock_260m_u_266m_vram_post_gpu_wave_and_fast_screen(
             clib.fe_dict_free(u_ptr)
 
 
+def test_signed_tree_growth_res_hback_and_rpc_overlap(monkeypatch):
+    """
+    Verify signed net-total-cost CUDA ranking, resonance signed (q*H +- rem) identities,
+    H_back/fast_engine high-RAM scaling, SetWalk Pass 4 signed tree growths +
+    negative-trunk bypass audit, and Stage 2 CPU <-> async GPU RPC overlap.
+    """
+    import inspect
+    import threading
+    import src.mitm2_engine as m2
+    import src.orchestrator as orch
+    import src.setwalk_engine as sw
+    import src.solvers.dag_synthesizer as ds
+    import src.solvers.fast_engine as fe
+    from src.dag_compiler import compile_dag
+    from src.verifier import verify_program
+
+    # 1. SetWalk Pass 4 signed tree growths + Negative-Trunk Bypass Audit (C++17 live)
+    assert sw.get_setwalk_clib() is not None
+    vl = 10**12
+
+    # 1a. Divisive associativity: (a / b) / c -> a / (b * c) reusing b * c
+    p_div = Puzzle(id="sw_div", seeds=[17, 19, 23, 17 * 19 * 9973], targets=[323, 9973], value_limit=vl)
+    defs_div = {
+        323: ("*", 17, 19),
+        189487: ("/", 3221279, 17),
+        9973: ("/", 189487, 19),
+    }
+    opt_div = sw.setwalk_optimize_defs(p_div, defs_div, time_budget=0.4, enable_pass3=True, n_threads=1)
+    assert len(opt_div) == 2
+    assert opt_div[9973][0] == "/" and opt_div[9973][2] == 323
+    prog_div = compile_dag(p_div, opt_div)
+    assert prog_div is not None and verify_program(p_div, prog_div).valid
+
+    # 1b. Inverted subtraction: c - (a - b) -> (c + b) - a reusing c + b
+    p_inv = Puzzle(id="sw_inv", seeds=[500003, 100037, 10009, 100003], targets=[510012, 409975], value_limit=vl)
+    defs_inv = {
+        510012: ("+", 500003, 10009),
+        90028: ("-", 100037, 10009),
+        409975: ("-", 500003, 90028),
+    }
+    opt_inv = sw.setwalk_optimize_defs(p_inv, defs_inv, time_budget=0.4, enable_pass3=True, n_threads=1)
+    assert len(opt_inv) == 2
+    prog_inv = compile_dag(p_inv, opt_inv)
+    assert prog_inv is not None and verify_program(p_inv, prog_inv).valid
+
+    # 1c. Distributive sibling factoring: (k * ox) + (k * oy) -> k * (ox + oy)
+    p_dist = Puzzle(id="sw_dist", seeds=[1009, 1013, 1019, 1031], targets=[2050288], value_limit=vl)
+    defs_dist = {
+        1022117: ("*", 1009, 1013),
+        1028171: ("*", 1009, 1019),
+        2050288: ("+", 1022117, 1028171),
+    }
+    opt_dist = sw.setwalk_optimize_defs(p_dist, defs_dist, time_budget=0.4, enable_pass3=True, n_threads=1)
+    assert len(opt_dist) == 2
+    prog_dist = compile_dag(p_dist, opt_dist)
+    assert prog_dist is not None and verify_program(p_dist, prog_dist).valid
+
+    # 1d. Negative-trunk bypass audit: private 2-op trunk with outdeg == 2 deleted via 1-op rewires
+    # g1 = 1009 * 1013 = 1022117 (target 0), p1 = 1019 * 1021 = 1040399, h = p1 + 1031 = 1041430 (outdeg=2)
+    # t1 = h + 1033 = 1042463 (= g1 + 20346), t2 = h + 1039 = 1042469 (= g1 + 20352)
+    p_neg = Puzzle(
+        id="sw_neg_trunk",
+        seeds=[1009, 1013, 1019, 1021, 1031, 1033, 1039, 20346, 20352],
+        targets=[1022117, 1042463, 1042469],
+        value_limit=vl,
+    )
+    defs_neg = {
+        1022117: ("*", 1009, 1013),
+        1040399: ("*", 1019, 1021),
+        1041430: ("+", 1040399, 1031),
+        1042463: ("+", 1041430, 1033),
+        1042469: ("+", 1041430, 1039),
+    }
+    opt_neg = sw.setwalk_optimize_defs(p_neg, defs_neg, time_budget=0.5, enable_pass3=True, n_threads=1)
+    assert len(opt_neg) == 3 and 1040399 not in opt_neg and 1041430 not in opt_neg
+    prog_neg = compile_dag(p_neg, opt_neg)
+    assert prog_neg is not None and verify_program(p_neg, prog_neg).valid
+
+    # 2. CUDA net total-cost ranking, Resonance Bridge signed identity, and H_back/fast_engine scaling
+    src_cuda = m2._CUDA_MITM_SRC
+    assert "est_tot = bc_c + ((bl_c + 2U) >> 2);" in src_cuda
+    assert "rank_n = sc + ((bl + 2U) >> 2);" in src_cuda
+
+    def _pack_rem_cand_py(bl_c: int, bc_c: int, op: int, rem: int) -> int:
+        est_tot = min(63, bc_c + ((bl_c + 2) >> 2))
+        bc_tie = min(7, bc_c)
+        return (est_tot << 58) | ((bl_c & 63) << 52) | (bc_tie << 49) | ((op & 3) << 47) | (rem & ((1 << 47) - 1))
+
+    # Cheap b_cost=2, 29-bit remainder strictly beats bloated b_cost=12, 28-bit remainder under atomicMin
+    assert _pack_rem_cand_py(29, 2, 0, 123) < _pack_rem_cand_py(28, 12, 0, 456)
+    # Same b_cost=2 still breaks ties by smaller bit length
+    assert _pack_rem_cand_py(24, 2, 0, 123) < _pack_rem_cand_py(28, 2, 0, 456)
+
+    probe_src = inspect.getsource(m2._gpu_probe_queries)
+    assert "res_bridge_cands" in probe_src
+    assert "hb_m_cands if 2 <= v <= vl})[:3584]" in probe_src
+    assert "d1_lim = min(n_d1, 160_000" in probe_src
+    assert "n_m2 = min(n_hm, 960" in probe_src
+
+    disc_src = inspect.getsource(m2.gpu_discover_puzzle_edges)
+    assert "use_y = 131_072 if max_s2 >= 220_000_000" in disc_src
+
+    # Verify exact signed overshoot arithmetic used by the Resonance Bridge
+    hv_test = 1_000_003
+    tv_overshoot = hv_test * 1009 - 47
+    q_h, r_h = divmod(tv_overshoot, hv_test)
+    assert (q_h + 1) * hv_test - tv_overshoot == 47
+
+    fe_c_src = fe._C_SOURCE
+    assert "cap >= 16000000U" in fe_c_src
+    assert "per_bl_rep = (cap >= 16000000U) ? 520U" in fe_c_src
+    assert "max_i_span = (cap >= 16000000U) ? 450000U" in fe_c_src
+
+    # 3. Orchestrator Stage 2 CPU <-> async GPU RPC edge discovery overlap
+    p_ov = Puzzle(
+        id="rpc_overlap_test",
+        seeds=[1009, 1013, 1019, 1021, 1031, 1033],
+        targets=[1063409505714, 1098502018338548],
+        value_limit=10**16,
+    )
+    expected_defs = {
+        1022117: ("*", 1009, 1013),
+        1041537223: ("*", 1022117, 1019),
+        1063409504683: ("*", 1041537223, 1021),
+        1063409505714: ("+", 1063409504683, 1031),
+        1098502018337539: ("*", 1063409504683, 1033),
+        1098502018338548: ("+", 1098502018337539, 1009),
+    }
+    expected_prog = compile_dag(p_ov, expected_defs)
+    assert expected_prog is not None and verify_program(p_ov, expected_prog).valid
+
+    barrier = threading.Barrier(2, timeout=3.0)
+    ov_threads: list[int] = []
+    captured_extra_recipes: list[tuple[str, int, int, int]] = []
+
+    def _fake_dag_solve(puzzle, **kwargs):
+        barrier.wait()
+        return list(expected_prog)
+
+    def _fake_discover_edges(puzzle, progs, **kwargs):
+        ov_threads.append(threading.get_ident())
+        barrier.wait()
+        return [("+", 1009, 1013, 2022)]
+
+    def _fake_gpu_native_solve(puzzle, initial_prog=None, **kwargs):
+        captured_extra_recipes.extend(kwargs.get("extra_recipes") or [])
+        return (list(initial_prog or expected_prog), [])
+
+    monkeypatch.setattr(m2, "_GPU_RPC_CLIENT", object())
+    monkeypatch.setattr(m2, "_GPU_SERVER_LOCAL", False)
+    monkeypatch.setattr(ds, "solve", _fake_dag_solve)
+    monkeypatch.setattr(m2, "gpu_discover_puzzle_edges", _fake_discover_edges)
+    monkeypatch.setattr(orch, "gpu_discover_puzzle_edges", _fake_discover_edges)
+    monkeypatch.setattr(m2, "gpu_native_solve_puzzle", _fake_gpu_native_solve)
+    monkeypatch.setattr(orch, "gpu_native_solve_puzzle", _fake_gpu_native_solve)
+    monkeypatch.setattr(m2, "has_gpu_mitm", lambda: True)
+    monkeypatch.setattr(orch, "has_gpu_mitm", lambda: True)
+    monkeypatch.setattr(orch, "mitm2_solve_puzzle", lambda *a, **kw: None)
+    monkeypatch.setattr(orch, "mitm2_gpu_assist", lambda *a, **kw: None)
+    monkeypatch.setattr(orch, "mitm2_lns_optimize", lambda p, prog, **kw: prog)
+    monkeypatch.setattr(orch, "is_gpu_pair_idle", lambda: True)
+
+    out_prog, telemetry = orch._solve_puzzle_with_telemetry(p_ov, sa_time=0.05, n_starts=1, ram_gb=4.0)
+    assert out_prog is not None and verify_program(p_ov, out_prog).valid
+    assert len(ov_threads) == 1 and ov_threads[0] != threading.get_ident()
+    assert ("+", 1009, 1013, 2022) in captured_extra_recipes
+
+
+
 
 
 
