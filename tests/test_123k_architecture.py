@@ -3454,7 +3454,7 @@ def test_hardware_extreme_unlock_260m_u_266m_vram_post_gpu_wave_and_fast_screen(
 
     gn_src = inspect.getsource(m2.gpu_native_solve_puzzle)
     assert "t_post_gpu = time.perf_counter()" in gn_src
-    assert "[:384]" in inspect.getsource(m2._gpu_probe_queries)
+    assert "[:384]" in inspect.getsource(m2._gpu_probe_queries_exec)
 
     # 3. dag_compiler fast_screen evaluates descending-Ershov (-ershov) without spills
     p_reg = Puzzle("fast_ershov", [2, 3], [6, 35], 1000, registers=4)
@@ -3579,7 +3579,7 @@ def test_signed_tree_growth_res_hback_and_rpc_overlap(monkeypatch):
     # Same b_cost=2 still breaks ties by smaller bit length
     assert _pack_rem_cand_py(24, 2, 0, 123) < _pack_rem_cand_py(28, 2, 0, 456)
 
-    probe_src = inspect.getsource(m2._gpu_probe_queries)
+    probe_src = inspect.getsource(m2._gpu_probe_queries_exec)
     assert "res_bridge_cands" in probe_src
     assert "hb_m_cands if 2 <= v <= vl})[:3584]" in probe_src
     assert "d1_lim = min(n_d1, 160_000" in probe_src
@@ -3824,6 +3824,92 @@ extern "C" int run_61b_test(
     edges_eg = eg.extract_egglog_edges(p_eg, [defs_eg], max_iters=2, time_budget=0.5)
     assert ("-", 100, 30, 70) in edges_eg
     assert "round2_expand_fn" in inspect.getsource(m2._gpu_probe_queries)
+
+
+def test_cupy_strict_searchsorted_pool_limit_and_oom_cleanup(monkeypatch):
+    """
+    Verify real-CuPy searchsorted contract (rejects np.uint64 scalars), pool_used_b-aware
+    set_limit + avail_vram calculation, and leak-free _gpu_probe_queries_exec isolation.
+    """
+    import inspect
+    import sys
+    import types
+    import numpy as np
+    import src.mitm2_engine as m2
+
+    def _strict_searchsorted(a, v, side="left", sorter=None):
+        if not isinstance(v, (int, float, np.ndarray)):
+            raise NotImplementedError("Only python scalars or ndarrays are supported for v")
+        return np.searchsorted(a, v, side=side, sorter=sorter)
+
+    seen_limits = []
+    free_cnt = [0]
+
+    class _StrictPool:
+        def free_all_blocks(self):
+            free_cnt[0] += 1
+        def set_limit(self, **kwargs):
+            if "size" in kwargs:
+                seen_limits.append(int(kwargs["size"]))
+        def used_bytes(self):
+            return 800 << 20  # simulates 800 MiB pinned Persistent Lattice on GPU 1
+        def total_bytes(self):
+            return 1 << 30
+
+    class _Dev:
+        def __init__(self, d=0): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    strict_cp = types.SimpleNamespace(
+        uint64=np.uint64, uint32=np.uint32, uint8=np.uint8, int64=np.int64, int32=np.int32, bool_=np.bool_,
+        empty=np.empty, zeros=np.zeros, ones=np.ones, arange=np.arange,
+        asarray=lambda a, dtype=None: np.asarray(a, dtype=dtype) if dtype is not None else np.asarray(a),
+        ascontiguousarray=np.ascontiguousarray, asnumpy=np.asarray, argsort=np.argsort, sort=np.sort,
+        where=np.where, sum=np.sum, searchsorted=_strict_searchsorted, clip=np.clip, concatenate=np.concatenate,
+        abs=np.abs, argmin=np.argmin,
+        get_default_memory_pool=lambda: _StrictPool(),
+        RawKernel=lambda src, name: (lambda *a, **kw: None),
+        cuda=types.SimpleNamespace(
+            Device=_Dev,
+            runtime=types.SimpleNamespace(
+                getDeviceCount=lambda: 1,
+                memGetInfo=lambda: (14_000 << 20, 14_911 << 20),
+            ),
+        ),
+    )
+
+    # 1. _build_y_bank and _gpu_searchsorted_u64 work under real-CuPy scalar rejection
+    pool_u64 = np.array([2, 3, 10, 1000, (1 << 32) + 5, (1 << 40) + 9], dtype=np.uint64)
+    cost_u8 = np.array([0, 0, 1, 2, 3, 4], dtype=np.uint8)
+    assert m2._gpu_searchsorted_u64(strict_cp, pool_u64, 1 << 32) == 4
+    y_out, _ = m2._build_y_bank(
+        strict_cp, pool_u64, cost_u8,
+        np.array([1, 2, 3], dtype=np.uint64),
+        np.array([5, 6], dtype=np.uint64),
+        6, 0, np.uint64(3), 7,
+    )
+    assert len(y_out) > 0 and any(int(v) < (1 << 32) for v in y_out)
+
+    # 2. _gpu_probe_queries vectorized fallback & set_limit never clamps below used_bytes()
+    monkeypatch.setitem(sys.modules, "cupy", strict_cp)
+    monkeypatch.setattr(m2, "has_gpu_mitm", lambda: True)
+    monkeypatch.setattr(m2, "_get_cuda_mitm_kernels", lambda cp, dev: None)
+    res_fb = m2._gpu_probe_queries(
+        [2, 3], [(13, 8, [(13, 0, 0, 0)])], 1 << 20,
+        max_s2=100_000, multi_gpu=False, require_nvrtc=False,
+    )
+    assert isinstance(res_fb, dict) and free_cnt[0] >= 2
+    assert seen_limits and seen_limits[0] > (800 << 20)
+
+    # 3. Verify _gpu_searchsorted_u64 replaced raw np.uint64 scalar searchsorted, and traceback clearing exists
+    src_exec = inspect.getsource(m2._gpu_probe_queries_exec)
+    src_outer = inspect.getsource(m2._gpu_probe_queries)
+    src_srv = inspect.getsource(m2._gpu_server_loop)
+    assert "cp.uint64(4097)" not in src_exec and "cp.uint64(1_000_001)" not in src_exec
+    assert "_gpu_searchsorted_u64" in src_exec
+    assert "__traceback__ = None" in src_outer and "__traceback__ = None" in src_srv
+
 
 
 

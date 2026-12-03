@@ -2336,7 +2336,7 @@ def _bucketed_sort_dict(
     dict_meta_h,
     n_dict: int,
     *,
-    bucket_max: int = 16_000_000,
+    bucket_max: int = 8_000_000,
     zero_copy_meta_gpu=None,
 ):
     """
@@ -2433,22 +2433,56 @@ def _bucketed_sort_dict(
             ranges.append((splits[bi], splits[bi + 1]))
         ranges.append((splits[-1], None))
 
+    use_chunked_where = bool(n_dict > 16_000_000 and callable(getattr(cp, "concatenate", None)))
+    chunk_scan = 8_000_000
     for lo_v, hi_v in ranges:
-        if lo_v is None and hi_v is None:
-            mask = cp.ones(n_dict, dtype=cp.bool_)
-        elif lo_v is None:
-            mask = dv_view < cp.uint64(hi_v)
-        elif hi_v is None:
-            mask = dv_view >= cp.uint64(lo_v)
+        if use_chunked_where:
+            chunk_parts = []
+            for cs_b in range(0, n_dict, chunk_scan):
+                ce_b = min(n_dict, cs_b + chunk_scan)
+                sub_dv = dv_view[cs_b:ce_b]
+                if lo_v is None and hi_v is None:
+                    m_sub = cp.ones(ce_b - cs_b, dtype=cp.bool_)
+                elif lo_v is None:
+                    m_sub = sub_dv < cp.uint64(hi_v)
+                elif hi_v is None:
+                    m_sub = sub_dv >= cp.uint64(lo_v)
+                else:
+                    m_sub = (sub_dv >= cp.uint64(lo_v)) & (sub_dv < cp.uint64(hi_v))
+                loc_i = cp.where(m_sub)[0].astype(cp.uint32)
+                del m_sub, sub_dv
+                if len(loc_i) > 0:
+                    if cs_b > 0:
+                        loc_i = loc_i + cp.uint32(cs_b)
+                    chunk_parts.append(loc_i)
+            if not chunk_parts:
+                continue
+            idx_b = chunk_parts[0] if len(chunk_parts) == 1 else cp.concatenate(chunk_parts)
+            chunk_parts.clear()
         else:
-            mask = (dv_view >= cp.uint64(lo_v)) & (dv_view < cp.uint64(hi_v))
-        idx_b = cp.where(mask)[0].astype(cp.uint32)
-        del mask
+            if lo_v is None and hi_v is None:
+                mask = cp.ones(n_dict, dtype=cp.bool_)
+            elif lo_v is None:
+                mask = dv_view < cp.uint64(hi_v)
+            elif hi_v is None:
+                mask = dv_view >= cp.uint64(lo_v)
+            else:
+                mask = (dv_view >= cp.uint64(lo_v)) & (dv_view < cp.uint64(hi_v))
+            idx_b = cp.where(mask)[0].astype(cp.uint32)
+            del mask
         _emit_sorted_slice(idx_b)
         del idx_b
 
     assert wpos == n_dict, f"Bucket sort count mismatch: {wpos} != {n_dict}"
     return pool_gpu, cost_gpu, pool_didx_out
+
+
+def _gpu_searchsorted_u64(cp, pool_gpu, val: int) -> int:
+    """Scalar uint64 searchsorted compatible with real CuPy (rejects np.uint64 scalars) and NumPy."""
+    import numpy as np  # type: ignore
+
+    res = cp.searchsorted(pool_gpu, cp.asarray(np.array([int(val)], dtype=np.uint64)))
+    return int(res[0].item())
 
 
 def _build_y_bank(
@@ -2475,7 +2509,7 @@ def _build_y_bank(
     s1_gt1 = s1_gpu[s1_gpu > 1] if len(s1_gpu) > 0 else s1_gpu
     rem_y = max(1, eff_max_y - int(len(s0_gt1)) - int(len(s1_gt1)))
     try:
-        split_32 = int(cp.searchsorted(pool_gpu, cp.uint64(1 << 32)).item())
+        split_32 = _gpu_searchsorted_u64(cp, pool_gpu, 1 << 32)
     except Exception:
         split_32 = 0
     if 0 < split_32 < n_pool:
@@ -2577,10 +2611,10 @@ def _gpu_probe_queries(
     eff_off_rad = max(1, min(int(off_rad), 63))
     eff_hops = max(1, min(int(residual_hops), 6))
 
-    dev_id: Optional[int] = None
+    dev_id_box: list[Optional[int]] = [None]
+    retry_half_s2 = False
     try:
         import cupy as cp  # type: ignore
-        import numpy as np  # type: ignore
 
         n_devs = max(1, int(cp.cuda.runtime.getDeviceCount()))
         use_multi = _GPU_MULTI_ACTIVE if multi_gpu is None else bool(multi_gpu)
@@ -2668,15 +2702,106 @@ def _gpu_probe_queries(
             n_bfs_roots = len(s0)
 
         dev_pref = _select_gpu_device(n_devs) if dev_override is None else (int(dev_override) % n_devs)
+        return _gpu_probe_queries_exec(
+            cp, dev_pref, n_devs, dev_id_box,
+            s0, s0_set, s0_costs, n_bfs_roots, target_queries, vl, shift, max_cost_pool, tag_mask,
+            max_s2, max_y, eff_off_rad, eff_hops, dev_override, y_shard_offset,
+            out_topk, out_tpair_edges, out_hubs, tpair_targets, enable_stage2, require_nvrtc,
+            round2_expand_fn,
+        )
+    except Exception as exc:
+        err_dev = dev_id_box[0]
+        _CUDA_LAST_ERROR = f"GPU probe failed on device={err_dev}: {exc!r}"
+        is_oom = "OutOfMemory" in type(exc).__name__ or "out of memory" in str(exc).lower()
+        diag_warn("gpu_mitm2", _CUDA_LAST_ERROR, exc, fatal_in_strict=(not is_oom))
+        exc.__traceback__ = None
+        del exc
+        gc.collect()
+        try:
+            import cupy as cp_e  # type: ignore
+            if err_dev is not None:
+                with cp_e.cuda.Device(err_dev):
+                    cp_e.get_default_memory_pool().free_all_blocks()
+        except Exception:
+            pass
+        if require_nvrtc and not is_oom:
+            raise RuntimeError(_CUDA_LAST_ERROR)
+        if is_oom and max_s2 > 2_000_000:
+            retry_half_s2 = True
+        else:
+            return {}
+    finally:
+        err_dev_f = dev_id_box[0]
+        try:
+            import cupy as cp_f  # type: ignore
+            if err_dev_f is not None:
+                with cp_f.cuda.Device(err_dev_f):
+                    cp_f.get_default_memory_pool().free_all_blocks()
+        except Exception as exc_f:
+            diag_warn("gpu_cleanup", f"Failed freeing CuPy memory pool on GPU {err_dev_f}", exc_f)
+    if retry_half_s2:
+        diag_info("gpu_mitm2", f"Retrying _gpu_probe_queries at half VRAM pool ({max_s2 // 2})")
+        return _gpu_probe_queries(
+            base_vals, target_queries, vl,
+            max_s2=max_s2 // 2, max_y=max(32_768, max_y // 2),
+            max_base=max_base, off_rad=eff_off_rad,
+            dev_override=dev_override, y_shard_offset=y_shard_offset, multi_gpu=multi_gpu,
+            out_topk=out_topk, out_tpair_edges=out_tpair_edges, out_hubs=out_hubs,
+            tpair_targets=tpair_targets, enable_stage2=enable_stage2,
+            alt_base_vals=alt_base_vals, residual_hops=eff_hops, require_nvrtc=require_nvrtc,
+            base_costs=base_costs, round2_expand_fn=round2_expand_fn,
+        )
+    return {}
 
-        with _gpu_device_lock(
-            dev_pref, n_devs=n_devs, allow_steal=(dev_override is None and not _GPU_SERVER_LOCAL)
-        ) as dev_id:
-            with cp.cuda.Device(dev_id):
+
+def _gpu_probe_queries_exec(
+    cp,
+    dev_pref: int,
+    n_devs: int,
+    dev_id_box: list[Optional[int]],
+    s0: list[int],
+    s0_set: set[int],
+    s0_costs: list[int],
+    n_bfs_roots: int,
+    target_queries: list[tuple[int, int, list[tuple[int, int, int, int]]]],
+    vl: int,
+    shift: int,
+    max_cost_pool: int,
+    tag_mask: int,
+    max_s2: int,
+    max_y: int,
+    eff_off_rad: int,
+    eff_hops: int,
+    dev_override: Optional[int],
+    y_shard_offset: int,
+    out_topk,
+    out_tpair_edges,
+    out_hubs,
+    tpair_targets,
+    enable_stage2: bool,
+    require_nvrtc: bool,
+    round2_expand_fn,
+) -> dict[int, tuple[int, list[tuple[str, int, int, int]]]]:
+    """Single isolated GPU probe execution frame so all CuPy buffers clear deterministically before retry/exit."""
+    import numpy as np  # type: ignore
+
+    dev_id: Optional[int] = None
+    ht_gpu = dict_vals = dict_meta = d_count = s1_gpu = s0_gpu = s0_costs_g = None
+    dict_vals_h = dict_meta_h = pool_gpu = cost_gpu = pool_didx_h = pool_didx_gpu = None
+    y_arr = yc_arr = pivots_gpu = best_gpu = topk_gpu = rem_slots_gpu = None
+    with _gpu_device_lock(
+        dev_pref, n_devs=n_devs, allow_steal=(dev_override is None and not _GPU_SERVER_LOCAL)
+    ) as dev_id:
+        dev_id_box[0] = dev_id
+        with cp.cuda.Device(dev_id):
+            try:
+                pool_obj = cp.get_default_memory_pool()
                 try:
-                    cp.get_default_memory_pool().free_all_blocks()
+                    pool_obj.free_all_blocks()
                 except Exception:
                     pass
+                used_fn = getattr(pool_obj, "used_bytes", None)
+                pool_used_b = int(used_fn()) if callable(used_fn) else 0
                 eff_max_s2 = int(max_s2)
                 eff_max_y = min(16_000_000, int(max_y))
                 mem_info_fn = getattr(getattr(cp.cuda, "runtime", None), "memGetInfo", None)
@@ -2684,17 +2809,22 @@ def _gpu_probe_queries(
                 if callable(mem_info_fn):
                     try:
                         free_b, total_b = mem_info_fn()
-                        safe_vram = max(256 << 20, min(int(free_b) - (420 << 20), int(total_b * 0.92)))
+                        safe_vram = max(256 << 20, min(int(free_b) - (550 << 20), int(total_b * 0.92) - pool_used_b))
                         eff_max_s2 = min(eff_max_s2, max(200_000, int(max(0, safe_vram - (2 << 30))) // 22))
+                        pool_obj.set_limit(size=min(int(total_b * 0.93), pool_used_b + safe_vram))
                     except Exception:
-                        pass
-                try:
-                    cp.get_default_memory_pool().set_limit(size=int(safe_vram))
-                except Exception:
+                        try:
+                            pool_obj.set_limit(fraction=0.92)
+                        except Exception:
+                            pass
+                else:
                     try:
-                        cp.get_default_memory_pool().set_limit(fraction=0.92)
+                        pool_obj.set_limit(size=pool_used_b + safe_vram)
                     except Exception:
-                        pass
+                        try:
+                            pool_obj.set_limit(fraction=0.92)
+                        except Exception:
+                            pass
 
                 vl_u = cp.uint64(vl)
                 sh_u = cp.uint64(shift)
@@ -2880,7 +3010,7 @@ def _gpu_probe_queries(
                         ht_bytes_cur = (1 << ht_pow) * 8
                         dict_bytes_cur = int(dict_alloc) * 16
                         avail_zc = max(0, int(safe_vram) - ht_bytes_cur - dict_bytes_cur)
-                        use_zero_copy = bool(is_real_cupy and avail_zc >= int(n_dict) * 13 + (800 << 20))
+                        use_zero_copy = bool(is_real_cupy and avail_zc >= int(n_dict) * 13 + (1200 << 20))
                         try:
                             cp.get_default_memory_pool().free_all_blocks()
                         except Exception:
@@ -2888,7 +3018,7 @@ def _gpu_probe_queries(
                         if use_zero_copy:
                             pool_gpu, cost_gpu, pool_didx_gpu = _bucketed_sort_dict(
                                 cp, dict_vals, None, None, n_dict,
-                                bucket_max=16_000_000, zero_copy_meta_gpu=dict_meta,
+                                bucket_max=8_000_000, zero_copy_meta_gpu=dict_meta,
                             )
                         else:
                             dict_vals_h = cp.asnumpy(dict_vals[:n_dict])
@@ -2899,7 +3029,7 @@ def _gpu_probe_queries(
                             except Exception:
                                 pass
                             pool_gpu, cost_gpu, pool_didx_h = _bucketed_sort_dict(
-                                cp, dict_vals, dict_vals_h, dict_meta_h, n_dict, bucket_max=16_000_000,
+                                cp, dict_vals, dict_vals_h, dict_meta_h, n_dict, bucket_max=8_000_000,
                             )
                             dict_vals = None
                         n_pool = int(len(pool_gpu))
@@ -3163,17 +3293,48 @@ def _gpu_probe_queries(
                         try:
                             core_fq = [it for it in flat_q if it[3] == 0 and it[0] > 1]
                             if core_fq and n_pool >= 16:
-                                le5_idx_g = cp.where(cost_gpu <= 5)[0]
-                                if len(le5_idx_g) > 524_288 and callable(getattr(cp, "concatenate", None)):
-                                    n_low_d = 327_680
-                                    rem_hi_d = 524_288 - n_low_d
-                                    hi_tail_g = le5_idx_g[n_low_d:]
-                                    stride_d = max(1, int(len(hi_tail_g)) // rem_hi_d)
-                                    dense_idx_g = cp.concatenate([le5_idx_g[:n_low_d], hi_tail_g[::stride_d][:rem_hi_d]])
-                                    del hi_tail_g
+                                n_low_d = 327_680
+                                max_dy_cap = 524_288
+                                if n_pool <= 1_000_000 or not callable(getattr(cp, "concatenate", None)):
+                                    le5_idx_g = cp.where(cost_gpu <= 5)[0]
+                                    if len(le5_idx_g) > max_dy_cap and callable(getattr(cp, "concatenate", None)):
+                                        rem_hi_d = max_dy_cap - n_low_d
+                                        hi_tail_g = le5_idx_g[n_low_d:]
+                                        stride_d = max(1, int(len(hi_tail_g)) // rem_hi_d)
+                                        dense_idx_g = cp.concatenate([le5_idx_g[:n_low_d], hi_tail_g[::stride_d][:rem_hi_d]])
+                                        del hi_tail_g
+                                    else:
+                                        dense_idx_g = le5_idx_g[:max_dy_cap]
+                                    del le5_idx_g
                                 else:
-                                    dense_idx_g = le5_idx_g[:524_288]
-                                del le5_idx_g
+                                    # Scan in bounded 4M chunks to avoid a 266M*8B (2.1GB) cp.where cumsum spike
+                                    low_parts = []
+                                    low_got = 0
+                                    scan_end = 0
+                                    for c_off in range(0, n_pool, 4_000_000):
+                                        c_end = min(n_pool, c_off + 4_000_000)
+                                        loc_le5 = cp.where(cost_gpu[c_off:c_end] <= 5)[0]
+                                        if len(loc_le5) > 0:
+                                            take = min(int(len(loc_le5)), n_low_d - low_got)
+                                            low_parts.append(loc_le5[:take] + c_off)
+                                            low_got += take
+                                        del loc_le5
+                                        scan_end = c_end
+                                        if low_got >= n_low_d:
+                                            break
+                                    if scan_end < n_pool and low_got < max_dy_cap:
+                                        rem_hi_d = max_dy_cap - low_got
+                                        stride_tail = max(1, (n_pool - scan_end) // 600_000)
+                                        tail_loc = cp.where(cost_gpu[scan_end::stride_tail] <= 5)[0]
+                                        if len(tail_loc) > 0:
+                                            t_step = max(1, int(len(tail_loc)) // rem_hi_d)
+                                            low_parts.append((tail_loc[::t_step][:rem_hi_d] * stride_tail) + scan_end)
+                                        del tail_loc
+                                    dense_idx_g = (
+                                        low_parts[0] if len(low_parts) == 1
+                                        else (cp.concatenate(low_parts) if low_parts else cp.empty(0, dtype=cp.int64))
+                                    )
+                                    low_parts.clear()
                                 n_dy = int(len(dense_idx_g))
                                 if n_dy > 0:
                                     dense_y_g = cp.ascontiguousarray(pool_gpu[dense_idx_g])
@@ -3389,12 +3550,20 @@ def _gpu_probe_queries(
                         if out_tpair_edges is not None or out_hubs is not None:
                             tp_t_list = [int(t) for t in (tpair_targets if tpair_targets is not None else [cq[0] for cq in target_queries]) if 0 < t <= vl][:256]
                             if len(tp_t_list) >= 2 and out_tpair_edges is not None:
-                                end_4k = int(cp.searchsorted(pool_gpu, cp.uint64(4097)).item())
+                                end_4k = _gpu_searchsorted_u64(cp, pool_gpu, 4097)
                                 lo_p4 = pool_gpu[:end_4k]
                                 lo_c4 = cost_gpu[:end_4k]
-                                tp_mask_4 = (lo_c4 <= 2) & (lo_p4 >= 2)
-                                tp_pool_extra = [int(v) for v in cp.asnumpy(lo_p4[cp.where(tp_mask_4)[0][:96]])]
-                                del tp_mask_4, lo_p4, lo_c4
+                                if len(lo_p4) > 2_000_000:
+                                    st_4k = max(1, len(lo_p4) // 32_768)
+                                    lo_p4_s = lo_p4[::st_4k]
+                                    lo_c4_s = lo_c4[::st_4k]
+                                    tp_pool_extra = [int(v) for v in cp.asnumpy(lo_p4_s[(lo_c4_s <= 2) & (lo_p4_s >= 2)])[:96]]
+                                    del lo_p4_s, lo_c4_s
+                                else:
+                                    tp_mask_4 = (lo_c4 <= 2) & (lo_p4 >= 2)
+                                    tp_pool_extra = [int(v) for v in cp.asnumpy(lo_p4[cp.where(tp_mask_4)[0][:96]])]
+                                    del tp_mask_4
+                                del lo_p4, lo_c4
                                 m_cands = sorted(
                                     {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 15, 16, 18, 20, 24, 25, 27, 30, 32, 36, 48, 64}
                                     | {v for v in s0 if 1 <= v <= 1024}
@@ -3939,21 +4108,39 @@ def _gpu_probe_queries(
                                 hb_m_cands.extend([int(v) for v in s0 if v > 100_000][:256])
                                 if tpair_targets:
                                     hb_m_cands.extend(sorted(int(t) for t in tpair_targets if 2 <= int(t) <= min(vl, 1 << 32))[:64])
-                                end_1m = int(cp.searchsorted(pool_gpu, cp.uint64(1_000_001)).item())
-                                lo_hb_idx = cp.where((cost_gpu[:end_1m] <= 4) & (pool_gpu[:end_1m] >= 2))[0]
-                                if len(lo_hb_idx) > 0:
-                                    st_lo_h = max(1, int(len(lo_hb_idx)) // 1800)
-                                    hb_m_cands.extend(int(v) for v in cp.asnumpy(pool_gpu[:end_1m][lo_hb_idx[::st_lo_h][:1800]]))
-                                del lo_hb_idx
+                                end_1m = _gpu_searchsorted_u64(cp, pool_gpu, 1_000_001)
+                                if end_1m > 0:
+                                    if end_1m > 2_000_000:
+                                        st_lo_s = max(1, end_1m // 32_768)
+                                        lo_p_s = pool_gpu[:end_1m:st_lo_s]
+                                        lo_c_s = cost_gpu[:end_1m:st_lo_s]
+                                        lo_hb_vals = cp.asnumpy(lo_p_s[(lo_c_s <= 4) & (lo_p_s >= 2)])
+                                        hb_m_cands.extend(int(v) for v in lo_hb_vals[:1800])
+                                        del lo_p_s, lo_c_s, lo_hb_vals
+                                    else:
+                                        lo_hb_idx = cp.where((cost_gpu[:end_1m] <= 4) & (pool_gpu[:end_1m] >= 2))[0]
+                                        if len(lo_hb_idx) > 0:
+                                            st_lo_h = max(1, int(len(lo_hb_idx)) // 1800)
+                                            hb_m_cands.extend(int(v) for v in cp.asnumpy(pool_gpu[:end_1m][lo_hb_idx[::st_lo_h][:1800]]))
+                                        del lo_hb_idx
                                 hi_lim_hb = min(vl, 1 << 32)
                                 if hi_lim_hb > 1_000_000:
-                                    end_hi_hb = int(cp.searchsorted(pool_gpu, cp.uint64(hi_lim_hb + 1)).item())
-                                    if end_hi_hb > end_1m:
-                                        hi_hb_idx = cp.where(cost_gpu[end_1m:end_hi_hb] <= 5)[0]
-                                        if len(hi_hb_idx) > 0:
-                                            st_hi_h = max(1, int(len(hi_hb_idx)) // 1800)
-                                            hb_m_cands.extend(int(v) for v in cp.asnumpy(pool_gpu[end_1m:end_hi_hb][hi_hb_idx[::st_hi_h][:1800]]))
-                                        del hi_hb_idx
+                                    end_hi_hb = _gpu_searchsorted_u64(cp, pool_gpu, hi_lim_hb + 1)
+                                    span_hi_hb = end_hi_hb - end_1m
+                                    if span_hi_hb > 0:
+                                        if span_hi_hb > 2_000_000:
+                                            st_hi_s = max(1, span_hi_hb // 32_768)
+                                            hi_p_s = pool_gpu[end_1m:end_hi_hb:st_hi_s]
+                                            hi_c_s = cost_gpu[end_1m:end_hi_hb:st_hi_s]
+                                            hi_hb_vals = cp.asnumpy(hi_p_s[hi_c_s <= 5])
+                                            hb_m_cands.extend(int(v) for v in hi_hb_vals[:1800])
+                                            del hi_p_s, hi_c_s, hi_hb_vals
+                                        else:
+                                            hi_hb_idx = cp.where(cost_gpu[end_1m:end_hi_hb] <= 5)[0]
+                                            if len(hi_hb_idx) > 0:
+                                                st_hi_h = max(1, int(len(hi_hb_idx)) // 1800)
+                                                hb_m_cands.extend(int(v) for v in cp.asnumpy(pool_gpu[end_1m:end_hi_hb][hi_hb_idx[::st_hi_h][:1800]]))
+                                            del hi_hb_idx
                                 if len(hb_m_cands) < 512 and n_y > 0:
                                     hb_m_cands.extend(int(v) for v in cp.asnumpy(y_arr[:1024]) if 2 <= int(v) <= hi_lim_hb)
                                 hb_m_uniq = sorted({v for v in hb_m_cands if 2 <= v <= vl})[:3584]
@@ -4157,6 +4344,10 @@ def _gpu_probe_queries(
                                 diag_warn("cuda_h_back", f"H_back probe failed on GPU {dev_id}", exc_hb)
                             finally:
                                 hb_t_g = hb_mv_g = hb_mc_g = ht_bk_g = ht_bs_g = b_vals_g = b_meta_g = b_cnt_g = meet_best_g = meet_slice = None
+                                try:
+                                    cp.get_default_memory_pool().free_all_blocks()
+                                except Exception:
+                                    pass
 
                         if round2_expand_fn is not None and n_pool >= 16:
                             try:
@@ -4242,9 +4433,8 @@ def _gpu_probe_queries(
                         tp_vals_g = tp_mvals_g = tp_mcost_g = tp_best_g = tp_rem_g = None
                         tp_vals_res_g = top_hubs_g = back_t_g = back_mv_g = back_mc_g = back_best_g = None
                         hb_t_g = hb_mv_g = hb_mc_g = ht_bk_g = ht_bs_g = b_vals_g = b_meta_g = b_cnt_g = meet_best_g = None
-                        ch_qv_g = ch_qt_g = ch_bc_g = ch_best_g = ch_rem_g = None
-                        if _nd_cl and _nd_cl >= 5_000_000:
-                            gc.collect()
+                        ch_qv_g = ch_qt_g = ch_bc_g = ch_best_g = ch_rem_g = lo_p4 = lo_c4 = None
+                        gc.collect()
                         try:
                             cp.get_default_memory_pool().free_all_blocks()
                         except Exception:
@@ -4471,8 +4661,7 @@ def _gpu_probe_queries(
 
                 def _vec_xy_probe(q_val: int, bc_val: int, cap_c: int, *, collect_small: bool = False):
                     qu = cp.uint64(q_val)
-                    dpos = cp.searchsorted(pool_gpu, qu)
-                    di = int(dpos.item())
+                    di = _gpu_searchsorted_u64(cp, pool_gpu, q_val)
                     out_direct = None
                     if di < n_pool and int(pool_gpu[di].item()) == q_val:
                         rx_d = _reconstruct_val(q_val)
@@ -4593,40 +4782,13 @@ def _gpu_probe_queries(
                 _record_gpu_peak_stats(dev_id, n_pool, n_y, cp)
                 diag_warn("cuda_fallback", f"Used vectorized CuPy probe fallback on GPU {dev_id} because NVRTC kernels were unavailable")
                 return results_fb
-    except Exception as exc:
-        _CUDA_LAST_ERROR = f"GPU probe failed on device={dev_id}: {exc!r}"
-        is_oom = "OutOfMemory" in type(exc).__name__ or "out of memory" in str(exc).lower()
-        diag_warn("gpu_mitm2", _CUDA_LAST_ERROR, exc, fatal_in_strict=(not is_oom))
-        if require_nvrtc and not is_oom:
-            raise
-        if is_oom and max_s2 > 2_000_000:
-            try:
-                import cupy as cp  # type: ignore
-                if dev_id is not None:
-                    with cp.cuda.Device(dev_id):
-                        cp.get_default_memory_pool().free_all_blocks()
-            except Exception:
-                pass
-            diag_info("gpu_mitm2", f"Retrying _gpu_probe_queries at half VRAM pool ({max_s2 // 2})")
-            return _gpu_probe_queries(
-                base_vals, target_queries, vl,
-                max_s2=max_s2 // 2, max_y=max(32_768, max_y // 2),
-                max_base=max_base, off_rad=eff_off_rad,
-                dev_override=dev_override, y_shard_offset=y_shard_offset, multi_gpu=multi_gpu,
-                out_topk=out_topk, out_tpair_edges=out_tpair_edges, out_hubs=out_hubs,
-                tpair_targets=tpair_targets, enable_stage2=enable_stage2,
-                alt_base_vals=alt_base_vals, residual_hops=eff_hops, require_nvrtc=require_nvrtc,
-                base_costs=base_costs,
-            )
-        return {}
-    finally:
-        try:
-            import cupy as cp  # type: ignore
-            if dev_id is not None:
-                with cp.cuda.Device(dev_id):
+            finally:
+                s0_gpu = vl_u = sh_u = s1_gpu = pool_gpu = cost_gpu = y_arr = yc_arr = None
+                try:
                     cp.get_default_memory_pool().free_all_blocks()
-        except Exception as exc_f:
-            diag_warn("gpu_cleanup", f"Failed freeing CuPy memory pool on GPU {dev_id}", exc_f)
+                except Exception:
+                    pass
+
 
 
 def _gpu_batch_2step_probe(
@@ -8259,8 +8421,17 @@ def _gpu_server_loop(
                     )
                     out_val = (res_d, s_topk, s_tp, s_hubs)
             except Exception as exc_rpc:
+                err_rpc_msg = f"GPU{dev_id} {fn_name}: {type(exc_rpc).__name__}: {exc_rpc}"
                 diag_warn("gpu_server_rpc", f"GPU{dev_id} {fn_name} failed", exc_rpc)
-                out_val = ("__RPC_ERROR__", f"GPU{dev_id} {fn_name}: {type(exc_rpc).__name__}: {exc_rpc}")
+                exc_rpc.__traceback__ = None
+                del exc_rpc
+                out_val = ("__RPC_ERROR__", err_rpc_msg)
+                try:
+                    gc.collect()
+                    with cp.cuda.Device(dev_id):
+                        cp.get_default_memory_pool().free_all_blocks()
+                except Exception:
+                    pass
             finally:
                 if busy_arr is not None:
                     try:

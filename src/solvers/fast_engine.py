@@ -131,7 +131,15 @@ def get_ram_profile(ram_gb: str | float = "auto") -> dict[str, int | float | str
             except ValueError:
                 eff_gb = avail_gb
     else:
-        eff_gb = max(avail_gb, 25.0) if (on_kaggle and total_gb >= 24.0) else avail_gb
+        if on_kaggle and total_gb >= 24.0:
+            if avail_gb >= 12.0:
+                eff_gb = max(avail_gb, 25.0)
+            elif avail_gb >= 8.0:
+                eff_gb = 16.0
+            else:
+                eff_gb = avail_gb
+        else:
+            eff_gb = avail_gb
 
     if eff_gb >= 22.0:
         # Kaggle (~29-31.35 GB RAM, Linux CoW fork):
@@ -5174,11 +5182,16 @@ class DictEngine:
         self.profile = get_ram_profile(ram_gb)
 
         cap = int(max_nodes if max_nodes is not None else self.profile["local_cap"])
+        scan_cap = min(cap, int(self.profile["local_scan"]))
+        p2_eff_cap = int(self.profile.get("p2_cap", 1_200_000))
+        if max_nodes is None and self.profile.get("mode") == "kaggle_high_ram" and detect_host_ram_gb()[1] < 11.0:
+            cap = min(cap, 12_000_000)
+            scan_cap = min(scan_cap, 4_000_000)
+            p2_eff_cap = min(p2_eff_cap, 12_000_000)
         ht_pow = int(self.profile["local_ht_pow"])
         while (1 << ht_pow) < cap * 2 and ht_pow < 27:
             ht_pow += 1
         pb = int(per_bucket if per_bucket is not None else self.profile["per_bucket"])
-        scan_cap = min(cap, int(self.profile["local_scan"]))
 
         self._caches: dict[bool, tuple[dict[int, Optional[tuple[str, int, int]]], dict[int, bool], dict[int, int]]] = {
             True: ({}, {}, {}),
@@ -5238,7 +5251,7 @@ class DictEngine:
                 got = int(self.clib.fe_dict_copy_scan_prefix(self.ctx, c_arr, ctypes.c_uint32(py_ns)))
                 self.D_sorted = list(c_arr[:got])
                 # Build Forward P2 2-factor table + 16-bit prefix LUT + cheap balanced divisors
-                p2_cap = int(self.profile.get("p2_cap", 1_200_000))
+                p2_cap = p2_eff_cap
                 self.p2_size = int(self.clib.fe_build_p2(self.ctx, ctypes.c_uint32(p2_cap))) if p2_cap > 0 else 0
                 # Dedicated clean cheap divisor pool (cost <= 8, 1..32b) unaffected by low-value saturation
                 cheap_n = 16_384
