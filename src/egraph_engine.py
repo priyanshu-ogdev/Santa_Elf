@@ -63,10 +63,20 @@ def _get_egglog_arith():
         yield rewrite(a - (b + c)).to((a - b) - c)
         yield rewrite(a - (b - c)).to((a + c) - b)
         yield rewrite((a / b) / c).to(a / (b * c))
+        yield rewrite((a * b) / b).to(a)
+        yield rewrite((a * b) / c).to(a * (b / c))
+        yield rewrite((a + b) / c).to((a / c) + (b / c))
+        yield rewrite((a - b) / c).to((a / c) - (b / c))
+        yield rewrite((a / c) + (b / c)).to((a + b) / c)
+        yield rewrite((a / c) - (b / c)).to((a - b) / c)
         yield rewrite(a * (b + c)).to(a * b + a * c)
         yield rewrite(a * (b - c)).to(a * b - a * c)
         yield rewrite(a * b + a * c).to(a * (b + c))
         yield rewrite(a * b - a * c).to(a * (b - c))
+        yield rewrite((a * a) - (b * b)).to((a + b) * (a - b))
+        yield rewrite((a + b) * (a - b)).to((a * a) - (b * b))
+        yield rewrite(a + a).to(a * _ValExpr(2))
+        yield rewrite(a * _ValExpr(2)).to(a + a)
         yield rewrite((a + b) - b).to(a)
         yield rewrite((a - b) + b).to(a)
         yield rewrite((a * b) + a).to(a * (b + _ValExpr(1)))
@@ -164,7 +174,8 @@ def extract_egglog_edges(
     if step_idx == 0:
         return set()
 
-    eg.run(arith_rules * max(1, min(3, max_iters)))
+    n_iters = max(1, min(4 if step_idx <= 650 else 2, max(max_iters, 3 if step_idx <= 650 else max_iters)))
+    eg.run(arith_rules * n_iters)
     ser = json.loads(eg._serialize().to_json())
     nodes = ser.get("nodes", {})
 
@@ -202,8 +213,9 @@ def extract_egglog_edges(
             continue
         op_nodes.append((oc, n0["eclass"], n1["eclass"], nd["eclass"]))
 
+    t_fix_lim = max(0.35, time_budget * 1.4)
     changed = True
-    while changed:
+    while changed and (time.perf_counter() - t0) < t_fix_lim:
         changed = False
         for oc, c0, c1, ec in op_nodes:
             if ec in ec_val:
@@ -343,7 +355,7 @@ def egraph_compress_defs(
         # Small e-graphs solve faster and deterministically on 1 worker without thread spin-up
         w = 1
     else:
-        w = min(4, max(2, os.cpu_count() or 4))
+        w = min(16, max(2, os.cpu_count() or 4))
     sv.parameters.num_search_workers = max(1, int(w))
     st = sv.Solve(m)
     if st not in (cp_model.OPTIMAL, cp_model.FEASIBLE):

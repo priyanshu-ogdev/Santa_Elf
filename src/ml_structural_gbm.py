@@ -278,23 +278,23 @@ def _build_policy_for_regime(puzzle: Puzzle, family: str, feats: list[float]) ->
         q_prio = 3
 
     if bits >= 58 and n_t >= 16:
-        w0_cap = 128_000_000 if family == "independent" else 112_000_000
-        w_max = 192_000_000 if family == "independent" else 160_000_000
-        t_bud = 26.0 if family == "independent" else 20.0
-        d_bud = 14.0
-        s_cuts = 3 if deep_bridge else 2
+        w0_cap = 154_000_000 if family == "independent" else 144_000_000
+        w_max = 266_000_000 if family == "independent" else 240_000_000
+        t_bud = 28.0 if family == "independent" else 26.0
+        d_bud = 16.0 if family == "independent" else 20.0
+        s_cuts = 4 if (deep_bridge or family in ("shared", "multiplicative")) else 3
     elif bits >= 48 and n_t >= 10:
-        w0_cap = 96_000_000 if family == "independent" else 80_000_000
-        w_max = 192_000_000 if family == "independent" else 160_000_000
-        t_bud = 18.0 if family == "independent" else 14.0
-        d_bud = 10.0
-        s_cuts = 2 if (family == "independent" or deep_bridge) else 1
+        w0_cap = 128_000_000 if family == "independent" else 112_000_000
+        w_max = 240_000_000 if family == "independent" else 224_000_000
+        t_bud = 22.0 if family == "independent" else 20.0
+        d_bud = 16.0
+        s_cuts = 3 if (family in ("independent", "shared", "multiplicative") or deep_bridge) else 2
     elif bits >= 38:
-        w0_cap = 64_000_000
-        w_max = 160_000_000
-        t_bud = 11.0
-        d_bud = 7.5
-        s_cuts = 2 if deep_bridge else 1
+        w0_cap = 80_000_000
+        w_max = 192_000_000
+        t_bud = 15.0
+        d_bud = 11.0
+        s_cuts = 2
     else:
         w0_cap = 20_000_000
         w_max = 40_000_000
@@ -304,12 +304,12 @@ def _build_policy_for_regime(puzzle: Puzzle, family: str, feats: list[float]) ->
 
     if smooth_sig >= 0.45 and bits >= 38:
         w0_cap = min(w_max, int(w0_cap * 1.20))
-        d_bud = min(16.0, d_bud * 1.15)
+        d_bud = min(22.0, d_bud * 1.15)
     elif deep_bridge and bits >= 42:
-        t_bud = min(30.0, t_bud * 1.15)
-        d_bud = min(16.0, d_bud * 1.12)
+        t_bud = min(32.0, t_bud * 1.15)
+        d_bud = min(22.0, d_bud * 1.12)
 
-    use_vb = (bits <= 36 and n_t <= 20)
+    use_vb = (bits <= 40 and n_t <= 24)
     max_tb = max((t.bit_length() for t in puzzle.targets if t > 0), default=0)
     return PuzzleResourcePolicy(
         family=family,
@@ -320,7 +320,7 @@ def _build_policy_for_regime(puzzle: Puzzle, family: str, feats: list[float]) ->
         dag_time_budget_s=d_bud,
         max_saddle_cuts=s_cuts,
         run_dag_synth=(vl >= 40),
-        use_value_beam=use_vb or (max_tb <= 34 and n_t <= 16),
+        use_value_beam=use_vb or (max_tb <= 36 and n_t <= 20),
         run_gpu_native=(vl >= 40 and n_t >= 1),
         regime_hint=f"{family.upper()}:{bits}b/{n_t}t",
     )
@@ -338,15 +338,15 @@ def compute_adaptive_time_multiplier(
     total_puzzles: int,
     elapsed_s: float,
     *,
-    target_wall_s: float = 28800.0,
+    target_wall_s: float = 29700.0,
     done_weight: Optional[float] = None,
     total_weight: Optional[float] = None,
     init_elapsed_s: float = 0.0,
 ) -> float:
     """
-    Compute regime-weighted pacing multiplier `[0.50 .. 1.75]` so large full-dataset runs
-    stay safely within Kaggle's 540m limit without falsely throttling heavy front-of-queue
-    `independent` puzzles due to one-time startup/initialization latency. Small runs (`< 40`) return `1.0`.
+    Compute regime-weighted pacing multiplier `[0.50 .. 2.15]` so large full-dataset runs
+    use Kaggle's 540m compute budget fully while reserving a ~45m safety margin and avoiding
+    falsely throttling heavy front-of-queue puzzles due to one-time startup latency.
     """
     if total_puzzles < 40 or done < 4 or elapsed_s <= 5.0 or target_wall_s <= 0.0:
         return 1.0
@@ -367,7 +367,7 @@ def compute_adaptive_time_multiplier(
         allow_per = rem_budget / float(rem)
         ratio = allow_per / max(0.25, avg_per)
     lo_floor = 0.65 if solve_el < float(target_wall_s) * 0.25 else 0.50
-    return max(lo_floor, min(1.75, ratio))
+    return max(lo_floor, min(2.15, ratio))
 
 
 def audit_puzzle_latent_structure(puzzle: Puzzle) -> LatentAuditReport:
@@ -390,6 +390,61 @@ def audit_puzzle_latent_structure(puzzle: Puzzle) -> LatentAuditReport:
     seeds = sorted(s for s in puzzle.seeds if 0 < s <= vl)
     seeds_set = set(seeds)
     ts = sorted(set(puzzle.targets) - seeds_set)
+
+    # Disambiguate true bilinear `shared` puzzles (`X_i * X_j` clique) from cross-scale
+    # `multiplicative` perturbed-ratio trees (e.g., `scored_0182` where `bit_span >= 14`).
+    if family == "shared" and vl >= (1 << 36) and len(ts) >= 8:
+        # Collect direct `isqrt(t)` from bottom 14 targets FIRST, plus top diagonal/factor candidates
+        c1_roots: list[int] = []
+        for t in ts[:min(14, len(ts))]:
+            if t >= 10_000:
+                r0 = math.isqrt(t)
+                if r0 > 100 and not any(abs(r0 - y) <= max(6, r0 // 1000) for y in c1_roots):
+                    c1_roots.append(r0)
+        for t in ts[:min(14, len(ts))]:
+            for c in (2, 4, 6, 8, 9, 12, 16, 18, 24, 36):
+                if t // c >= 10_000:
+                    rc = math.isqrt((t + (c >> 1)) // c)
+                    if rc > 100 and not any(abs(rc - y) <= max(6, rc // 1000) for y in c1_roots):
+                        c1_roots.append(rc)
+        uniq_r = c1_roots[:16]
+        # Build all pairwise products Q_ij = r_i * r_j and require tight small-residual matches (|r|<=5000, M<=64)
+        # with at least one cross-product `i != j` OR >= 4 distinct targets tightly explained (`0599`, `0162`)
+        tight_pair_hits: Counter[tuple[int, int]] = Counter()
+        pairs_q = [
+            (i, j, uniq_r[i] * uniq_r[j])
+            for i in range(len(uniq_r))
+            for j in range(i, len(uniq_r))
+            if uniq_r[i] * uniq_r[j] <= vl
+        ]
+        exact_q_targets = 0
+        for tv in ts:
+            best_m = None
+            for ii, jj, qv in pairs_q:
+                if qv > tv * 2:
+                    continue
+                m = max(1, (tv + (qv >> 1)) // qv)
+                if m <= 64 and m * qv <= vl and abs(tv - m * qv) <= 5_000:
+                    best_m = (ii, jj)
+                    break
+            if best_m is not None:
+                tight_pair_hits[best_m] += 1
+                exact_q_targets += 1
+        has_bilinear_clique = exact_q_targets >= 4 and any(k[0] != k[1] for k in tight_pair_hits)
+        if not has_bilinear_clique and feats[11] >= 14.0:
+            ratio_links = 0
+            for i_a in range(len(ts)):
+                ta = ts[i_a]
+                if ta < 16:
+                    continue
+                for tb in ts[i_a + 1 :]:
+                    for q in (1, 2, 3):
+                        p = (q * tb + (ta >> 1)) // ta
+                        if 2 <= p <= 1024 and abs(q * tb - p * ta) <= max(100_000, ta // 5000):
+                            ratio_links += 1
+                            break
+            if ratio_links >= max(4, len(ts) // 5):
+                family = "multiplicative"
 
     latent_hubs: set[int] = set()
     hub_scores: Counter[int] = Counter()
@@ -429,9 +484,10 @@ def audit_puzzle_latent_structure(puzzle: Puzzle) -> LatentAuditReport:
                 _add_edge("*", sa, sb, pr)
                 seed_pows.append(pr)
 
+    ts_sample = ts if len(ts) <= 24 else list(dict.fromkeys(ts[:12] + ts[-12:]))
     q_anc_cnt: Counter[int] = Counter()
     for sp in seed_pows[:24]:
-        for t in ts[:24]:
+        for t in ts_sample:
             q = (t + (sp >> 1)) // sp
             if 2 <= q <= vl and abs(t - q * sp).bit_length() <= 20:
                 q_anc_cnt[q] += 1
@@ -444,7 +500,7 @@ def audit_puzzle_latent_structure(puzzle: Puzzle) -> LatentAuditReport:
     for d0 in (2, 3, 5, 7, 10, 12, 16):
         if d0 not in d_small:
             d_small.append(d0)
-    for t in ts[:24]:
+    for t in ts_sample:
         for d0 in d_small[:10]:
             rem_m = t % d0
             for adj_d in (rem_m, d0 - rem_m):
@@ -488,11 +544,12 @@ def audit_puzzle_latent_structure(puzzle: Puzzle) -> LatentAuditReport:
     for cv, cnt_cv in core_freq.most_common(12):
         _add_hub(cv, 4 + cnt_cv * 3)
 
-    for i in range(min(len(ts), 18)):
-        ti = ts[i]
-        for j in range(i + 1, min(len(ts), i + 10)):
-            g = math.gcd(ti, ts[j])
-            if 16 <= g < ti and g <= vl:
+    ts_gcd = ts if len(ts) <= 24 else list(dict.fromkeys(ts[:10] + ts[-14:]))
+    for i in range(len(ts_gcd)):
+        ti = ts_gcd[i]
+        for j in range(i + 1, min(len(ts_gcd), i + 12)):
+            g = math.gcd(ti, ts_gcd[j])
+            if 16 <= g <= vl and (g < ti or g < ts_gcd[j]):
                 _add_hub(g, 8)
 
     policy = _build_policy_for_regime(puzzle, family, feats)
@@ -538,6 +595,8 @@ def analyze_resource_utilization(
     saddle_stats: Optional[dict[str, int]] = None,
     kaggle_limit_min: float = 540.0,
     init_elapsed_s: float = 0.0,
+    done_weight: Optional[float] = None,
+    total_weight: Optional[float] = None,
 ) -> dict:
     """
     Compute live & end-of-run hardware efficiency metrics across Host RAM, CPUs, Dual-T4 VRAM,
@@ -565,18 +624,37 @@ def analyze_resource_utilization(
     t_alg = float(st.get("dag_synth", 0.0) or 0.0)
     t_rec = float(st.get("recombiner", 0.0) or 0.0) + float(st.get("postprocess", 0.0) or 0.0)
 
-    solve_el = max(0.0, float(elapsed_s) - max(0.0, float(init_elapsed_s)))
-    eta_min = ((solve_el / done) * (total_puzzles - done) / 60.0) if (0 < done < total_puzzles and solve_el > 0.0) else 0.0
+    init_el_pos = max(0.0, float(init_elapsed_s))
+    solve_el = max(0.0, float(elapsed_s) - init_el_pos)
+    if (
+        done_weight is not None
+        and total_weight is not None
+        and done_weight > 0.0
+        and total_weight > done_weight
+        and 0 < done < total_puzzles
+        and solve_el > 0.0
+    ):
+        eta_min = ((solve_el / float(done_weight)) * max(0.0, float(total_weight) - float(done_weight)) / 60.0)
+    else:
+        eta_min = ((solve_el / done) * (total_puzzles - done) / 60.0) if (0 < done < total_puzzles and solve_el > 0.0) else 0.0
     proj_tot_min = (elapsed_s / 60.0) + eta_min
     margin_min = kaggle_limit_min - proj_tot_min
+    est_1000_lin_min = (
+        round((init_el_pos + (solve_el / float(done)) * 1000.0) / 60.0, 1)
+        if (total_puzzles < 1000 and done > 0 and solve_el > 0.0)
+        else round(proj_tot_min, 1)
+    )
 
     ss = saddle_stats or {}
     return {
+        "done": int(done),
+        "total_puzzles": int(total_puzzles),
         "ram_used_pct": round(ram_pct, 1),
         "ram_rss_gb": round(rss_gb, 2),
         "gpu_peak_vram_pct": [round(x, 1) for x in gpu_peak_pcts],
         "gpu_idle_skew_mb": round(vram_skew_mb, 1),
         "proj_total_min": round(proj_tot_min, 1),
+        "est_1000_linear_min": est_1000_lin_min,
         "kaggle_margin_min": round(margin_min, 1),
         "stage_share": {"gpu": round(t_gpu, 1), "alg": round(t_alg, 1), "rec_post": round(t_rec, 1)},
         "saddle_waves": int(ss.get("waves_gt0", 0)),
@@ -588,9 +666,15 @@ def analyze_resource_utilization(
 def format_resource_utilization_summary(rep: dict) -> str:
     """Format concise single-line resource utilization audit string."""
     gp = "/".join(f"{v:.0f}%" for v in rep.get("gpu_peak_vram_pct", ())) or "n/a"
+    done_r = int(rep.get("done", 0) or 0)
+    tot_r = int(rep.get("total_puzzles", 0) or 0)
+    if 0 < tot_r < 100 and done_r >= tot_r:
+        time_lbl = f"Batch={rep.get('proj_total_min', 0):.1f}m (Lin1000p~{rep.get('est_1000_linear_min', 0):.0f}m)"
+    else:
+        time_lbl = f"Proj={rep.get('proj_total_min', 0):.0f}m (margin {rep.get('kaggle_margin_min', 0):+.0f}m)"
     return (
         f"UtilAudit[RAM={rep.get('ram_used_pct', 0):.0f}% | GPU_pk={gp} | "
         f"Skew={rep.get('gpu_idle_skew_mb', 0):.0f}MB | "
-        f"Proj={rep.get('proj_total_min', 0):.0f}m (margin {rep.get('kaggle_margin_min', 0):+.0f}m) | "
+        f"{time_lbl} | "
         f"SaddleW1+={rep.get('saddle_waves', 0)}/commits={rep.get('saddle_commits', 0)}]"
     )

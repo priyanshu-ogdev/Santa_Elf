@@ -78,8 +78,21 @@ def detect_host_ram_gb() -> tuple[float, float]:
     return 8.0, 4.0
 
 
+def _read_proc_pss_gb(smaps_path: str = "/proc/self/smaps_rollup") -> float:
+    """Read Linux process Proportional Set Size (`Pss:` in GiB) for fork/CoW-accurate memory telemetry."""
+    if os.path.exists(smaps_path):
+        try:
+            with open(smaps_path, encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("Pss:"):
+                        return int(line.split()[1]) / (1024 * 1024)
+        except Exception:
+            pass
+    return 0.0
+
+
 def get_ram_telemetry() -> dict[str, float]:
-    """Return current host total/used/avail GB and current process RSS GB."""
+    """Return current host total/used/avail GB, process RSS GB, and CoW-accurate PSS GB."""
     tot_gb, avail_gb = detect_host_ram_gb()
     used_gb = max(0.0, tot_gb - avail_gb)
     rss_gb = 0.0
@@ -97,6 +110,7 @@ def get_ram_telemetry() -> dict[str, float]:
         "used_gb": used_gb,
         "avail_gb": avail_gb,
         "proc_rss_gb": rss_gb,
+        "proc_pss_gb": _read_proc_pss_gb(),
     }
 
 
@@ -113,8 +127,8 @@ def get_ram_profile(ram_gb: str | float = "auto") -> dict[str, int | float | str
         eff_gb = float(ram_gb)
     elif isinstance(ram_gb, str) and ram_gb != "auto":
         _named_profiles = {
-            "kaggle_high_ram": 25.0,
-            "kaggle": 25.0,
+            "kaggle_high_ram": 30.0,
+            "kaggle": 30.0,
             "high_ram_16g": 16.0,
             "high": 16.0,
             "medium_ram": 8.0,
@@ -143,28 +157,30 @@ def get_ram_profile(ram_gb: str | float = "auto") -> dict[str, int | float | str
 
     if eff_gb >= 22.0:
         # Kaggle (~29-31.35 GB RAM, Linux CoW fork):
-        # High-RAM + full Dual-T4 GPU synchronization (~23-26 GB peak host RAM out of 31.35 GB, ~90% VRAM/T4):
-        # 260M CoW U (~6.34 GB shared, ht=2^29) + Twin-T4 Host Mirrors + D_local + P2 + 300M/T4 GPU pools.
+        # Target ~85-90% aggregate host RAM (~26-28 GiB / 31.35 GiB):
+        # ~20 GiB shared CoW Universal U (740M nodes, ht_pow=31, 12M scan_vals)
+        # + 4 workers x (16M D_local + 8M P2 + 8M MITM2) + 2 GPU Servers.
+        hi_u = eff_gb >= 27.5
         return {
             "mode": "kaggle_high_ram",
             "eff_gb": eff_gb,
-            "univ_cap": 380_000_000,
-            "univ_ht_pow": 30,
-            "local_cap": 44_000_000,
-            "local_ht_pow": 27,
-            "local_scan": 12_000_000,
-            "per_bucket": 520_000,
+            "univ_cap": 740_000_000 if hi_u else 540_000_000,
+            "univ_ht_pow": 31 if hi_u else 30,
+            "local_cap": 16_000_000,
+            "local_ht_pow": 25,
+            "local_scan": 4_000_000,
+            "per_bucket": 160_000,
             "mitm_div_scan": 400_000,
-            "p2_cap": 32_000_000,
-            "bidir_divs": 4800,
-            "smooth_offset_lim": 240,
-            "milp_max_edges": 7_500,
-            "milp_time": 3.5,
-            "compiler_trials": 192,
-            "superopt_time": 3.2,
-            "mitm2_max_nodes": 2_000_000,
-            "mitm2_lns_nodes": 1_100_000,
-            "setwalk_time": 2.6,
+            "p2_cap": 8_000_000,
+            "bidir_divs": 4_800,
+            "smooth_offset_lim": 256,
+            "milp_max_edges": 9_500,
+            "milp_time": 4.5,
+            "compiler_trials": 224,
+            "superopt_time": 3.8,
+            "mitm2_max_nodes": 8_000_000,
+            "mitm2_lns_nodes": 4_500_000,
+            "setwalk_time": 3.2,
             "gpu_mitm2_pool": 266_000_000,
         }
     if eff_gb >= 14.0:
@@ -173,21 +189,21 @@ def get_ram_profile(ram_gb: str | float = "auto") -> dict[str, int | float | str
             "eff_gb": eff_gb,
             "univ_cap": 20_000_000,
             "univ_ht_pow": 26,
-            "local_cap": 6_000_000,
-            "local_ht_pow": 24,
-            "local_scan": 3_000_000,
-            "per_bucket": 110_000,
-            "mitm_div_scan": 260_000,
-            "p2_cap": 6_000_000,
-            "bidir_divs": 3400,
-            "smooth_offset_lim": 190,
+            "local_cap": 2_000_000,
+            "local_ht_pow": 22,
+            "local_scan": 1_000_000,
+            "per_bucket": 18_000,
+            "mitm_div_scan": 175_000,
+            "p2_cap": 1_400_000,
+            "bidir_divs": 1_800,
+            "smooth_offset_lim": 140,
             "milp_max_edges": 5_500,
-            "milp_time": 2.8,
+            "milp_time": 3.2,
             "compiler_trials": 128,
-            "superopt_time": 2.4,
+            "superopt_time": 2.8,
             "mitm2_max_nodes": 1_100_000,
             "mitm2_lns_nodes": 700_000,
-            "setwalk_time": 2.0,
+            "setwalk_time": 2.4,
             "gpu_mitm2_pool": 200_000_000,
         }
     if eff_gb >= 10.5:
@@ -196,14 +212,14 @@ def get_ram_profile(ram_gb: str | float = "auto") -> dict[str, int | float | str
             "eff_gb": eff_gb,
             "univ_cap": 20_000_000,
             "univ_ht_pow": 26,
-            "local_cap": 6_000_000,
-            "local_ht_pow": 24,
-            "local_scan": 3_000_000,
-            "per_bucket": 120_000,
-            "mitm_div_scan": 280_000,
-            "p2_cap": 6_000_000,
-            "bidir_divs": 3000,
-            "smooth_offset_lim": 180,
+            "local_cap": 1_600_000,
+            "local_ht_pow": 22,
+            "local_scan": 950_000,
+            "per_bucket": 18_000,
+            "mitm_div_scan": 170_000,
+            "p2_cap": 1_350_000,
+            "bidir_divs": 1_750,
+            "smooth_offset_lim": 132,
             "milp_max_edges": 5_000,
             "milp_time": 2.5,
             "compiler_trials": 112,
@@ -219,14 +235,14 @@ def get_ram_profile(ram_gb: str | float = "auto") -> dict[str, int | float | str
             "eff_gb": eff_gb,
             "univ_cap": 16_000_000,
             "univ_ht_pow": 26,
-            "local_cap": 1_800_000,
-            "local_ht_pow": 23,
-            "local_scan": 1_000_000,
-            "per_bucket": 38_000,
-            "mitm_div_scan": 190_000,
-            "p2_cap": 2_200_000,
-            "bidir_divs": 2400,
-            "smooth_offset_lim": 128,
+            "local_cap": 1_200_000,
+            "local_ht_pow": 22,
+            "local_scan": 900_000,
+            "per_bucket": 17_000,
+            "mitm_div_scan": 165_000,
+            "p2_cap": 1_250_000,
+            "bidir_divs": 1_700,
+            "smooth_offset_lim": 120,
             "milp_max_edges": 4_500,
             "milp_time": 2.0,
             "compiler_trials": 72,
@@ -353,6 +369,28 @@ static inline int bd_seen_has(const BigDict *d, uint64_t v) {
         && ((d->seen_bits_arr[v >> 6] & (1ULL << (v & 63U))) != 0ULL);
 }
 
+static inline int bd_bloom_may_have(const BigDict *d, uint64_t k) {
+    if (!d || k == 0ULL || k > d->vl) return 0;
+    if (d->bloom && d->seen_bits_arr && k < d->seen_lim) {
+        return (d->seen_bits_arr[k >> 6] & (1ULL << (k & 63U))) != 0ULL;
+    }
+    if (d->bloom) {
+        uint64_t hv = hash64(k);
+        uint64_t bm = (1ULL << (hv & 63U)) | (1ULL << ((hv >> 6) & 63U)) | (1ULL << ((hv >> 12) & 63U));
+        return (d->bloom[(uint32_t)(hv >> 20) & d->bloom_mask] & bm) == bm;
+    }
+    return 1;
+}
+
+static inline int bd_may_have_fast(const BigDict *d, uint64_t v) {
+    if (!d || v == 0ULL || v > d->vl) return 0;
+    if (d->seen_bits_arr && v < d->seen_lim) {
+        return (d->seen_bits_arr[v >> 6] & (1ULL << (v & 63U))) != 0ULL;
+    }
+    if (d->bloom) return bd_bloom_may_have(d, v);
+    return (v < (1ULL << 36)) ? 1 : 0;
+}
+
 static inline uint32_t radix64_key(uint64_t v) {
     if (v <= 1ULL) return (uint32_t)v;
     int bl = bl64(v);
@@ -391,7 +429,7 @@ static inline uint32_t vals_lower_bound(
 
 static inline int32_t bd_find(const BigDict *d, uint64_t k) {
     if (!d || k == 0 || k > d->vl) return -1;
-    if (d->bloom && d->seen_bits_arr && k < d->seen_lim && !(d->seen_bits_arr[k >> 6] & (1ULL << (k & 63U)))) return -1;
+    if (d->seen_bits_arr && k < d->seen_lim && !(d->seen_bits_arr[k >> 6] & (1ULL << (k & 63U)))) return -1;
     uint64_t hv = hash64(k);
     if (d->bloom) {
         uint64_t bm = (1ULL << (hv & 63U)) | (1ULL << ((hv >> 6) & 63U)) | (1ULL << ((hv >> 12) & 63U));
@@ -407,6 +445,11 @@ static inline int32_t bd_find(const BigDict *d, uint64_t k) {
         if (d->vals[idx] == k) return idx;
         h = (h + 1U) & sm;
     }
+}
+
+static inline int32_t bd_find_bloom(const BigDict *d, uint64_t k) {
+    if (!bd_may_have_fast(d, k)) return -1;
+    return bd_find(d, k);
 }
 
 static inline int bd_add(
@@ -524,10 +567,27 @@ static void free_bigdict(BigDict *d) {
     free(d);
 }
 
-static BigDict* alloc_bigdict(uint32_t cap, uint32_t ht_pow, uint64_t vl) {
-    if (cap > 420000000U) cap = 420000000U;
+#ifndef _WIN32
+static void bd_advise_hugepage(void *p, size_t sz) {
+#ifdef MADV_HUGEPAGE
+    if (!p || sz < (4ULL << 20)) return;
+    uintptr_t a = ((uintptr_t)p + 4095ULL) & ~(uintptr_t)4095ULL;
+    uintptr_t end = (uintptr_t)p + sz;
+    if (end > a + (2ULL << 20)) {
+        size_t len = (end - a) & ~(size_t)4095ULL;
+        madvise((void *)a, len, MADV_HUGEPAGE);
+    }
+#else
+    (void)p; (void)sz;
+#endif
+}
+#endif
+
+static BigDict* alloc_bigdict_ex(uint32_t cap, uint32_t ht_pow, uint64_t vl, int skip_ht_clear) {
+    if (cap > 800000000U) cap = 800000000U;
     if (ht_pow < 12U) ht_pow = 12U;
-    while ((1ULL << ht_pow) < (uint64_t)cap * 2ULL && ht_pow < 31U) ht_pow++;
+    while ((1ULL << ht_pow) < (uint64_t)cap * 2ULL && ht_pow < 30U) ht_pow++;
+    while ((1ULL << ht_pow) < (uint64_t)cap + ((uint64_t)cap >> 1) && ht_pow < 31U) ht_pow++;
     BigDict *d = (BigDict *)calloc(1, sizeof(BigDict));
     if (!d) return NULL;
     uint64_t ht_size = 1ULL << ht_pow;
@@ -537,7 +597,8 @@ static BigDict* alloc_bigdict(uint32_t cap, uint32_t ht_pow, uint64_t vl) {
     d->vl = vl;
 
     uint32_t sbits = 24U;
-    if (cap >= 20000000U) sbits = 28U;
+    if (cap >= 200000000U) sbits = 31U;
+    else if (cap >= 20000000U) sbits = 28U;
     else if (cap >= 6000000U) sbits = 27U;
     else if (cap >= 1500000U) sbits = 26U;
     size_t seen_words = (size_t)1ULL << (sbits - 6U);
@@ -564,9 +625,19 @@ static BigDict* alloc_bigdict(uint32_t cap, uint32_t ht_pow, uint64_t vl) {
         free_bigdict(d);
         return NULL;
     }
-    memset(d->ht, 0xFF, sz_h);
+#ifndef _WIN32
+    bd_advise_hugepage(d->vals, sz_v);
+    bd_advise_hugepage(d->meta, sz_m);
+    bd_advise_hugepage(d->ht, sz_h);
+    bd_advise_hugepage(d->seen_bits_arr, sz_s);
+#endif
+    if (!skip_ht_clear) memset(d->ht, 0xFF, sz_h);
     d->alloc_bytes = (uint64_t)(sz_v + sz_m + sz_h + sz_s + sizeof(BigDict));
     return d;
+}
+
+static BigDict* alloc_bigdict(uint32_t cap, uint32_t ht_pow, uint64_t vl) {
+    return alloc_bigdict_ex(cap, ht_pow, vl, 0);
 }
 
 /* Build split-word 3-bit Bloom prefilter and L2/L3-resident cost<=8 sorted slice. */
@@ -576,8 +647,10 @@ static void bd_finalize_accel(BigDict *d, int build_tier8) {
         uint64_t *blm = d->bloom;
         uint32_t nw = d->shm_bloom_words;
         if (!blm) {
-            uint32_t max_words = (d->n > 40000000U) ? (1U << 24) : (1U << 21);
-            uint64_t want_bits = (uint64_t)d->n * 8ULL;
+            uint32_t max_words = (d->n > 180000000U) ? (1U << 26)
+                               : ((d->n > 20000000U) ? (1U << 24)
+                               : ((d->n > 4000000U) ? (1U << 23) : (1U << 21)));
+            uint64_t want_bits = (uint64_t)d->n * 14ULL;
             if (want_bits < (1ULL << 18)) want_bits = (1ULL << 18);
             nw = 4096U;
             while ((uint64_t)nw * 64ULL < want_bits && nw < max_words) nw <<= 1U;
@@ -660,6 +733,20 @@ typedef struct {
     int32_t bcap[65];
 } UnivWorkerArg;
 
+static inline void univ_prefetch_v(const BigDict *d, uint64_t v) {
+#if defined(__GNUC__) || defined(__clang__)
+    if (v == 0 || v > d->vl) return;
+    if (d->seen_bits_arr && v < d->seen_lim && (d->seen_bits_arr[v >> 6] & (1ULL << (v & 63U)))) return;
+    uint64_t hv = hash64(v);
+    uint32_t sh = (uint32_t)(hv >> 58) & (N_SHARDS - 1);
+    uint32_t sb = sh << d->shard_shift;
+    uint32_t h = (uint32_t)hv & d->shard_mask;
+    __builtin_prefetch(&d->ht[sb | h], 0, 1);
+#else
+    (void)d; (void)v;
+#endif
+}
+
 static inline void univ_par_add(UnivWorkerArg *w, uint64_t v, uint32_t pa, uint32_t pb, uint8_t op, uint8_t cost) {
     BigDict *d = w->d;
     if (v == 0 || v > d->vl || w->local_n >= w->max_idx) return;
@@ -673,13 +760,23 @@ static inline void univ_par_add(UnivWorkerArg *w, uint64_t v, uint32_t pa, uint3
     uint32_t sm = d->shard_mask;
     uint32_t h = (uint32_t)hv & sm;
     uint32_t slot = w->base_idx + w->local_n;
-    d->vals[slot] = v;
-    d->meta[slot] = pack_meta(pa, pb, op, cost);
+    int wrote = 0;
     for (uint32_t pr = 0U; pr <= sm; pr++) {
         int32_t idx = __atomic_load_n(&d->ht[sb | h], __ATOMIC_ACQUIRE);
         if (idx < 0) {
+            if (!wrote) {
+                d->vals[slot] = v;
+                d->meta[slot] = pack_meta(pa, pb, op, cost);
+                wrote = 1;
+            }
             int32_t expected = -1;
             if (__atomic_compare_exchange_n(&d->ht[sb | h], &expected, (int32_t)slot, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                if (d->seen_bits_arr && v < d->seen_lim) {
+                    uint64_t sbit = 1ULL << (v & 63U);
+                    if ((d->seen_bits_arr[v >> 6] & sbit) == 0ULL) {
+                        __atomic_fetch_or(&d->seen_bits_arr[v >> 6], sbit, __ATOMIC_RELAXED);
+                    }
+                }
                 w->local_n++;
                 w->bcnt[bl]++;
                 return;
@@ -691,72 +788,269 @@ static inline void univ_par_add(UnivWorkerArg *w, uint64_t v, uint32_t pa, uint3
     }
 }
 
+typedef struct {
+    BigDict *d;
+    int tid;
+    int n_threads;
+    uint32_t pa_end;
+    uint32_t shard_base;
+    uint32_t shard_len;
+    size_t ht_start;
+    size_t ht_count;
+    uint32_t bm_mask;
+} UnivAccelArg;
+
+static void univ_ht_clear_body(UnivAccelArg *a) {
+    if (a->ht_count > 0U) {
+        memset(a->d->ht + a->ht_start, 0xFF, a->ht_count * sizeof(int32_t));
+    }
+}
+
+static void univ_fin_body(UnivAccelArg *a) {
+    BigDict *d = a->d;
+    uint64_t *blm = d->bloom;
+    uint32_t bm_m = a->bm_mask;
+    for (uint32_t i = (uint32_t)a->tid; i < a->pa_end; i += (uint32_t)a->n_threads) {
+        uint64_t vv = d->vals[i];
+        if (vv == 0ULL) continue;
+        if (d->seen_bits_arr && vv < d->seen_lim) {
+            uint64_t sb = 1ULL << (vv & 63U);
+            if ((d->seen_bits_arr[vv >> 6] & sb) == 0ULL) {
+                __atomic_fetch_or(&d->seen_bits_arr[vv >> 6], sb, __ATOMIC_RELAXED);
+            }
+        }
+        if (blm && bm_m > 0U) {
+            uint64_t hv = hash64(vv);
+            uint32_t bi = (uint32_t)(hv >> 20) & bm_m;
+            uint64_t bm = (1ULL << (hv & 63U)) | (1ULL << ((hv >> 6) & 63U)) | (1ULL << ((hv >> 12) & 63U));
+            if ((__atomic_load_n(&blm[bi], __ATOMIC_RELAXED) & bm) != bm) {
+                __atomic_fetch_or(&blm[bi], bm, __ATOMIC_RELAXED);
+            }
+        }
+    }
+    for (uint32_t k = 0U; k < a->shard_len; k++) {
+        uint64_t vv = d->vals[a->shard_base + k];
+        if (vv == 0ULL) continue;
+        if (d->seen_bits_arr && vv < d->seen_lim) {
+            uint64_t sb = 1ULL << (vv & 63U);
+            if ((d->seen_bits_arr[vv >> 6] & sb) == 0ULL) {
+                __atomic_fetch_or(&d->seen_bits_arr[vv >> 6], sb, __ATOMIC_RELAXED);
+            }
+        }
+        if (blm && bm_m > 0U) {
+            uint64_t hv = hash64(vv);
+            uint32_t bi = (uint32_t)(hv >> 20) & bm_m;
+            uint64_t bm = (1ULL << (hv & 63U)) | (1ULL << ((hv >> 6) & 63U)) | (1ULL << ((hv >> 12) & 63U));
+            if ((__atomic_load_n(&blm[bi], __ATOMIC_RELAXED) & bm) != bm) {
+                __atomic_fetch_or(&blm[bi], bm, __ATOMIC_RELAXED);
+            }
+        }
+    }
+}
+
+#ifdef _WIN32
+static DWORD WINAPI win_ht_clear_worker(LPVOID arg) { univ_ht_clear_body((UnivAccelArg *)arg); return 0; }
+static DWORD WINAPI win_fin_worker(LPVOID arg) { univ_fin_body((UnivAccelArg *)arg); return 0; }
+#else
+static void* posix_ht_clear_worker(void *arg) { univ_ht_clear_body((UnivAccelArg *)arg); return NULL; }
+static void* posix_fin_worker(void *arg) { univ_fin_body((UnivAccelArg *)arg); return NULL; }
+#endif
+
+typedef struct {
+    uint64_t v;
+    uint32_t pa;
+    uint32_t pb;
+    uint8_t op;
+    uint8_t cost;
+    uint32_t sb_idx;
+} UnivCand;
+
+static inline void univ_flush_batch(UnivWorkerArg *w, UnivCand *buf, int cnt) {
+    BigDict *d = w->d;
+    int kept = 0;
+    for (int k = 0; k < cnt; k++) {
+        uint64_t v = buf[k].v;
+        if (v == 0ULL || v > d->vl) continue;
+        if (d->seen_bits_arr && v < d->seen_lim && (d->seen_bits_arr[v >> 6] & (1ULL << (v & 63U)))) continue;
+        int bl = bl64(v);
+        if (w->bcap[bl] > 0 && w->bcnt[bl] >= w->bcap[bl]) continue;
+        uint64_t hv = hash64(v);
+        uint32_t sh = (uint32_t)(hv >> 58) & (N_SHARDS - 1);
+        uint32_t sb = sh << d->shard_shift;
+        uint32_t h = (uint32_t)hv & d->shard_mask;
+#if defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch(&d->ht[sb | h], 1, 1);
+#endif
+        buf[kept] = buf[k];
+        buf[kept].sb_idx = sb | h;
+        kept++;
+    }
+    uint32_t sm = d->shard_mask;
+    for (int k = 0; k < kept && w->local_n < w->max_idx; k++) {
+        uint64_t v = buf[k].v;
+        int bl = bl64(v);
+        if (w->bcap[bl] > 0 && w->bcnt[bl] >= w->bcap[bl]) continue;
+        uint32_t sb = buf[k].sb_idx & ~sm;
+        uint32_t h = buf[k].sb_idx & sm;
+        uint32_t slot = w->base_idx + w->local_n;
+        int wrote = 0;
+        for (uint32_t pr = 0U; pr <= sm; pr++) {
+            int32_t idx = __atomic_load_n(&d->ht[sb | h], __ATOMIC_ACQUIRE);
+            if (idx < 0) {
+                if (!wrote) {
+                    d->vals[slot] = v;
+                    d->meta[slot] = pack_meta(buf[k].pa, buf[k].pb, buf[k].op, buf[k].cost);
+                    wrote = 1;
+                }
+                int32_t expected = -1;
+                if (__atomic_compare_exchange_n(&d->ht[sb | h], &expected, (int32_t)slot, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    if (d->seen_bits_arr && v < d->seen_lim) {
+                        uint64_t sbit = 1ULL << (v & 63U);
+                        if ((d->seen_bits_arr[v >> 6] & sbit) == 0ULL) {
+                            __atomic_fetch_or(&d->seen_bits_arr[v >> 6], sbit, __ATOMIC_RELAXED);
+                        }
+                    }
+                    w->local_n++;
+                    w->bcnt[bl]++;
+                    break;
+                }
+                idx = expected;
+            }
+            if (idx >= 0 && d->vals[idx] == v) break;
+            h = (h + 1U) & sm;
+        }
+    }
+}
+
 static void univ_worker_body(UnivWorkerArg *w) {
     BigDict *d = w->d;
     uint32_t nt = (uint32_t)(w->n_threads > 0 ? w->n_threads : 1);
     uint32_t tid = (uint32_t)(w->tid >= 0 ? w->tid : 0);
-    uint32_t d5 = w->d5_end;
-    uint32_t j_cap = (d->cap >= 200000000U) ? 680U : 520U;
-    uint32_t j_lim = d5 < j_cap ? d5 : j_cap;
-    uint32_t pa_end = w->phase_a_end;
-    uint32_t span_b = (pa_end > w->d6_end) ? (pa_end - w->d6_end) : 0U;
-    uint32_t target_is = (d->cap >= 200000000U) ? 900000U : 440000U;
-    uint32_t stride_i = (span_b > target_is) ? (span_b / target_is) : 1U;
-    if (stride_i < 1U) stride_i = 1U;
-    uint64_t since_add = 0ULL;
-    for (uint32_t i = w->d6_end + tid * stride_i; i < pa_end && w->local_n < w->max_idx; i += nt * stride_i) {
+    uint32_t d2 = w->d5_end;      /* [0..d2): cost <= 2 (~3,759 exact base items) */
+    uint32_t pa_end = w->phase_a_end; /* [d2..pa_end): cost = 3 (~8.08M exact d3 items) */
+    uint32_t span_d3 = (pa_end > d2) ? (pa_end - d2) : 0U;
+    UnivCand cbuf[24];
+    int ccnt = 0;
+
+    /* Stage P4A (Parallel batched depth-4: all d3 x fundamental d0..2 -> crisp cost 4..6) */
+    uint32_t j_lim_a = d2 < ((d->cap >= 300000000U) ? 1400U : 720U) ? d2 : ((d->cap >= 300000000U) ? 1400U : 720U);
+    uint32_t tgt_i_a = (d->cap >= 300000000U) ? span_d3 : ((d->cap >= 100000000U) ? 2400000U : 900000U);
+    uint32_t stride_ia = (tgt_i_a > 0U && span_d3 > tgt_i_a) ? (span_d3 / tgt_i_a) : 1U;
+    if (stride_ia < 1U) stride_ia = 1U;
+    uint32_t budget_a = (w->max_idx * 45U) / 100U;
+    for (uint32_t i = d2 + tid * stride_ia; i < pa_end && w->local_n < budget_a; i += nt * stride_ia) {
         uint64_t a = d->vals[i];
-        if (a == 0ULL || bl64(a) > 40) continue;
-        uint32_t prev_n = w->local_n;
-        for (uint32_t j = 0; j < j_lim && w->local_n < w->max_idx; j++) {
+        if (a == 0ULL || bl64(a) > 48) continue;
+        for (uint32_t j = 0U; j < j_lim_a && w->local_n < budget_a; j++) {
             uint64_t b = d->vals[j];
-            u128 p = (u128)a * (u128)b;
-            if (p <= (u128)d->vl) univ_par_add(w, (uint64_t)p, i, j, OP_MUL, 8);
+            if (j > 0U) {
+                u128 p = (u128)a * (u128)b;
+                if (p <= (u128)d->vl) cbuf[ccnt++] = (UnivCand){(uint64_t)p, i, j, OP_MUL, 6, 0U};
+            }
             u128 s = (u128)a + (u128)b;
-            if (s <= (u128)d->vl) univ_par_add(w, (uint64_t)s, i, j, OP_ADD, 8);
+            if (s <= (u128)d->vl) cbuf[ccnt++] = (UnivCand){(uint64_t)s, i, j, OP_ADD, 6, 0U};
             if (a != b) {
                 uint64_t hi = a > b ? a : b, lo = a > b ? b : a;
                 uint32_t phi = a > b ? i : j, plo = a > b ? j : i;
-                univ_par_add(w, hi - lo, phi, plo, OP_SUB, 8);
+                cbuf[ccnt++] = (UnivCand){hi - lo, phi, plo, OP_SUB, 6, 0U};
             }
-        }
-        if ((w->local_n - prev_n) < 6U) {
-            since_add += j_lim;
-            if (since_add > 450000ULL) break;
-        } else {
-            since_add = 0ULL;
+            if (ccnt >= 18) { univ_flush_batch(w, cbuf, ccnt); ccnt = 0; }
         }
     }
-    /* Parallel Phase C: disjoint-partitioned Phase A x d6 fallback to saturate high-value bands quickly */
-    if (w->local_n < (w->max_idx * 94U) / 100U && pa_end > w->d6_end) {
-        uint32_t tgt_ca = (d->cap >= 200000000U) ? 24000U : 10000U;
-        uint32_t stride_a = span_b > tgt_ca ? (span_b / tgt_ca) : 1U;
-        uint32_t stride_b = (w->d6_end - d5) > 900U ? ((w->d6_end - d5) / 900U) : 1U;
-        uint64_t since_c = 0ULL;
-        for (uint32_t i = w->d6_end + tid * stride_a; i < pa_end && w->local_n < w->max_idx; i += nt * stride_a) {
+    if (ccnt > 0) { univ_flush_batch(w, cbuf, ccnt); ccnt = 0; }
+
+    /* Stage P4B (Parallel batched d3 x strided d3 across ALL bit-lengths -> dense cost 7) */
+    if (w->local_n < w->max_idx && span_d3 > 16U) {
+        uint32_t tgt_i_b = (d->cap >= 400000000U) ? span_d3 : ((d->cap >= 120000000U) ? 2600000U : 700000U);
+        uint32_t stride_ib = (span_d3 > tgt_i_b) ? (span_d3 / tgt_i_b) : 1U;
+        if (stride_ib < 1U) stride_ib = 1U;
+        uint32_t n_jb = (d->cap >= 400000000U) ? 480U : ((d->cap >= 120000000U) ? 320U : 200U);
+        uint32_t stride_jb = (span_d3 > n_jb) ? (span_d3 / n_jb) : 1U;
+        if (stride_jb < 1U) stride_jb = 1U;
+        uint32_t budget_b = (w->max_idx * 88U) / 100U;
+        uint64_t miss_b = 0ULL;
+        for (uint32_t i = d2 + tid * stride_ib; i < pa_end && w->local_n < budget_b; i += nt * stride_ib) {
             uint64_t a = d->vals[i];
-            if (a == 0ULL || bl64(a) > 38) continue;
-            uint32_t prev_c = w->local_n;
-            for (uint32_t j = d5; j < w->d6_end && w->local_n < w->max_idx; j += stride_b) {
+            if (a == 0ULL || bl64(a) > 46) continue;
+            uint32_t prev_n = w->local_n;
+            uint32_t j_off = (i * 7U + tid) % stride_jb;
+            for (uint32_t j = d2 + j_off; j < pa_end && w->local_n < budget_b; j += stride_jb) {
                 uint64_t b = d->vals[j];
-                if (bl64(b) > 38) continue;
+                if (b <= 1ULL || bl64(b) > 44) continue;
                 u128 p = (u128)a * (u128)b;
-                if (p <= (u128)d->vl) univ_par_add(w, (uint64_t)p, i, j, OP_MUL, 9);
+                if (p <= (u128)d->vl) cbuf[ccnt++] = (UnivCand){(uint64_t)p, i, j, OP_MUL, 7, 0U};
                 u128 s = (u128)a + (u128)b;
-                if (s <= (u128)d->vl) univ_par_add(w, (uint64_t)s, i, j, OP_ADD, 9);
+                if (s <= (u128)d->vl) cbuf[ccnt++] = (UnivCand){(uint64_t)s, i, j, OP_ADD, 7, 0U};
                 if (a != b) {
                     uint64_t hi = a > b ? a : b, lo = a > b ? b : a;
                     uint32_t phi = a > b ? i : j, plo = a > b ? j : i;
-                    univ_par_add(w, hi - lo, phi, plo, OP_SUB, 9);
+                    cbuf[ccnt++] = (UnivCand){hi - lo, phi, plo, OP_SUB, 7, 0U};
                 }
+                if (ccnt >= 18) { univ_flush_batch(w, cbuf, ccnt); ccnt = 0; }
             }
-            if ((w->local_n - prev_c) < 3U) {
-                since_c += 900ULL;
-                if (since_c > 320000ULL) break;
+            if (ccnt > 0) { univ_flush_batch(w, cbuf, ccnt); ccnt = 0; }
+            if ((w->local_n - prev_n) < 4U) {
+                miss_b += n_jb;
+                if (miss_b > 280000ULL) break;
             } else {
-                since_c = 0ULL;
+                miss_b = 0ULL;
             }
         }
+    }
+    if (ccnt > 0) { univ_flush_batch(w, cbuf, ccnt); ccnt = 0; }
+
+    /* Stage P5 (Parallel thread-local depth-5 top-up: each shard reads ONLY its own d4 values x d0..2) */
+    if (w->local_n < w->max_idx) {
+        uint32_t cur_loc = w->local_n;
+        uint32_t j_lim_c = d2 < 720U ? d2 : 720U;
+        uint32_t stride_c = (cur_loc > 1500000U) ? (cur_loc / 1500000U) : 1U;
+        if (stride_c < 1U) stride_c = 1U;
+        for (uint32_t off = 0U; off < cur_loc && w->local_n < w->max_idx; off += stride_c) {
+            uint32_t i = w->base_idx + off;
+            uint64_t a = d->vals[i];
+            if (a == 0ULL || bl64(a) > 45) continue;
+            for (uint32_t j = 1U; j < j_lim_c && w->local_n < w->max_idx; j++) {
+                uint64_t b = d->vals[j];
+                u128 p = (u128)a * (u128)b;
+                if (p <= (u128)d->vl) cbuf[ccnt++] = (UnivCand){(uint64_t)p, i, j, OP_MUL, 8, 0U};
+                u128 s = (u128)a + (u128)b;
+                if (s <= (u128)d->vl) cbuf[ccnt++] = (UnivCand){(uint64_t)s, i, j, OP_ADD, 8, 0U};
+                if (a != b) {
+                    uint64_t hi = a > b ? a : b, lo = a > b ? b : a;
+                    uint32_t phi = a > b ? i : j, plo = a > b ? j : i;
+                    cbuf[ccnt++] = (UnivCand){hi - lo, phi, plo, OP_SUB, 8, 0U};
+                }
+                if (ccnt >= 18) { univ_flush_batch(w, cbuf, ccnt); ccnt = 0; }
+            }
+        }
+        if (ccnt > 0) { univ_flush_batch(w, cbuf, ccnt); ccnt = 0; }
+    }
+    /* Secondary wide pass over d4 if bucket limits left slots */
+    if (w->local_n < (w->max_idx * 96U) / 100U) {
+        uint32_t cur_loc2 = w->local_n;
+        uint32_t stride_c2 = (cur_loc2 > 400000U) ? (cur_loc2 / 400000U) : 1U;
+        if (stride_c2 < 1U) stride_c2 = 1U;
+        uint32_t stride_j2 = (span_d3 > 160U) ? (span_d3 / 160U) : 1U;
+        for (uint32_t off = 0U; off < cur_loc2 && w->local_n < w->max_idx; off += stride_c2) {
+            uint32_t i = w->base_idx + off;
+            uint64_t a = d->vals[i];
+            if (a == 0ULL || bl64(a) > 42) continue;
+            for (uint32_t j = d2 + (off % stride_j2); j < pa_end && w->local_n < w->max_idx; j += stride_j2) {
+                uint64_t b = d->vals[j];
+                if (b <= 1ULL || bl64(b) > 40) continue;
+                u128 p = (u128)a * (u128)b;
+                if (p <= (u128)d->vl) cbuf[ccnt++] = (UnivCand){(uint64_t)p, i, j, OP_MUL, 9, 0U};
+                u128 s = (u128)a + (u128)b;
+                if (s <= (u128)d->vl) cbuf[ccnt++] = (UnivCand){(uint64_t)s, i, j, OP_ADD, 9, 0U};
+                if (a != b) {
+                    uint64_t hi = a > b ? a : b, lo = a > b ? b : a;
+                    uint32_t phi = a > b ? i : j, plo = a > b ? j : i;
+                    cbuf[ccnt++] = (UnivCand){hi - lo, phi, plo, OP_SUB, 9, 0U};
+                }
+                if (ccnt >= 18) { univ_flush_batch(w, cbuf, ccnt); ccnt = 0; }
+            }
+        }
+        if (ccnt > 0) { univ_flush_batch(w, cbuf, ccnt); ccnt = 0; }
     }
     if (w->local_n < w->max_idx) {
         d->vals[w->base_idx + w->local_n] = 0ULL;
@@ -773,13 +1067,17 @@ static void* posix_univ_worker(void *arg) { univ_worker_body((UnivWorkerArg *)ar
 static void _populate_univ_bigdict(BigDict *d, int n_threads) {
     uint32_t cap = d->cap;
     if (n_threads < 1) n_threads = 1;
-    if (n_threads > 8) n_threads = 8;
+    if (n_threads > 16) n_threads = 16;
+
+    /* Defer Bloom filter writes until parallel univ_fin_body so depth 0..3 build has 0 extra DRAM RMWs */
+    uint64_t *saved_blm = d->bloom;
+    d->bloom = NULL;
 
     for (int bl = 1; bl <= 64; bl++) {
-        if (bl <= 24)      d->bucket_cap[bl] = (int32_t)(cap / 12U);
-        else if (bl <= 38) d->bucket_cap[bl] = (int32_t)(cap / 14U);
-        else if (bl <= 46) d->bucket_cap[bl] = (int32_t)(cap / 28U);
-        else               d->bucket_cap[bl] = (int32_t)(cap / 75U);
+        if (bl <= 24)      d->bucket_cap[bl] = (int32_t)(cap / 10U);
+        else if (bl <= 38) d->bucket_cap[bl] = (int32_t)(cap / 12U);
+        else if (bl <= 46) d->bucket_cap[bl] = (int32_t)(cap / 20U);
+        else               d->bucket_cap[bl] = (int32_t)(cap / 45U);
     }
 
     bd_add(d, 1ULL, EMPTY_PA, EMPTY_PA, OP_ADD, 0, 0);
@@ -794,15 +1092,23 @@ static void _populate_univ_bigdict(BigDict *d, int n_threads) {
         bd_add(d, sq, (uint32_t)isq, (uint32_t)isq, OP_MUL, c_next, 0);
     }
 
-    /* Depth 1..6 exhaustive (~75,955 nodes in <25ms) */
-    uint32_t ls = 0, le = d->n, d5_end = 0;
-    for (int depth = 1; depth <= 6 && d->n < cap; depth++) {
+    /* Depth 1..3 exhaustive (~3,759 d<=2 + ~8.08M d=3 in <0.7s) with software prefetch; depth 4+ runs parallel */
+    uint32_t ls = 0, le = d->n, d2_end = d->n;
+    for (int depth = 1; depth <= 3 && d->n < cap; depth++) {
+        uint8_t c_est = (uint8_t)(depth <= 63 ? depth : 63);
         for (uint32_t i = ls; i < le && d->n < cap; i++) {
             uint64_t a = d->vals[i];
             for (uint32_t j = 0; j < le && d->n < cap; j++) {
                 if (j > i && j >= ls) continue;
+                if (j + 6U < le && depth >= 3) {
+                    uint64_t bn = d->vals[j + 6U];
+                    u128 pn = (u128)a * (u128)bn;
+                    if (pn <= (u128)d->vl) univ_prefetch_v(d, (uint64_t)pn);
+                    u128 sn = (u128)a + (u128)bn;
+                    if (sn <= (u128)d->vl) univ_prefetch_v(d, (uint64_t)sn);
+                    if (a != bn) univ_prefetch_v(d, a > bn ? (a - bn) : (bn - a));
+                }
                 uint64_t b = d->vals[j];
-                uint8_t c_est = (uint8_t)(depth <= 63 ? depth : 63);
                 u128 p = (u128)a * (u128)b;
                 if (p <= (u128)d->vl) bd_add(d, (uint64_t)p, i, j, OP_MUL, c_est, 0);
                 u128 s = (u128)a + (u128)b;
@@ -816,32 +1122,20 @@ static void _populate_univ_bigdict(BigDict *d, int n_threads) {
             }
         }
         ls = le; le = d->n;
-        if (depth == 5) d5_end = d->n;
+        if (depth == 2) d2_end = d->n;
     }
 
-    /* Phase A (d6 x <= d5): ~6.6M low-cost nodes in ~0.9s */
-    uint32_t d6_end = d->n;
-    for (uint32_t i = d5_end; i < d6_end && d->n < cap; i++) {
-        uint64_t a = d->vals[i];
-        for (uint32_t j = 0; j < d5_end && d->n < cap; j++) {
-            uint64_t b = d->vals[j];
-            u128 p = (u128)a * (u128)b;
-            if (p <= (u128)d->vl) bd_add(d, (uint64_t)p, i, j, OP_MUL, 7, 1);
-            u128 s = (u128)a + (u128)b;
-            if (s <= (u128)d->vl) bd_add(d, (uint64_t)s, i, j, OP_ADD, 7, 1);
-            if (a != b) {
-                uint64_t hi = a > b ? a : b, lo = a > b ? b : a;
-                uint32_t phi = a > b ? i : j, plo = a > b ? j : i;
-                bd_add(d, hi - lo, phi, plo, OP_SUB, 7, 1);
-            }
-        }
-    }
-
-    /* Phase B (Parallel lock-free sharded expansion across Phase A x <= d5) */
+    /* Parallel depth 4+ batched lock-free 64-shard expansion across ALL CPU cores */
     uint32_t pa_end = d->n;
     uint32_t total_valid = pa_end;
+    uint32_t span_starts[17];
+    uint32_t span_lens[17];
+    int n_spans = 1;
+    span_starts[0] = 1U;
+    span_lens[0] = (pa_end > 1U) ? (pa_end - 1U) : 0U;
+    d->bloom = saved_blm;
     if (pa_end < cap) {
-        UnivWorkerArg wargs[8];
+        UnivWorkerArg wargs[16];
         uint32_t chunk = (cap - pa_end) / (uint32_t)n_threads;
         for (int t = 0; t < n_threads; t++) {
             wargs[t].d = d;
@@ -850,8 +1144,8 @@ static void _populate_univ_bigdict(BigDict *d, int n_threads) {
             wargs[t].base_idx = pa_end + (uint32_t)t * chunk;
             wargs[t].max_idx = chunk;
             wargs[t].local_n = 0;
-            wargs[t].d5_end = d5_end;
-            wargs[t].d6_end = d6_end;
+            wargs[t].d5_end = d2_end;
+            wargs[t].d6_end = pa_end;
             wargs[t].phase_a_end = pa_end;
             memset(wargs[t].bcnt, 0, sizeof(wargs[t].bcnt));
             for (int bl = 1; bl <= 64; bl++) {
@@ -860,30 +1154,63 @@ static void _populate_univ_bigdict(BigDict *d, int n_threads) {
             }
         }
 #ifdef _WIN32
-        HANDLE th[8];
+        HANDLE th[16];
         for (int t = 0; t < n_threads; t++) th[t] = CreateThread(NULL, 0, win_univ_worker, &wargs[t], 0, NULL);
         WaitForMultipleObjects((DWORD)n_threads, th, TRUE, INFINITE);
         for (int t = 0; t < n_threads; t++) CloseHandle(th[t]);
 #else
-        pthread_t th[8];
+        pthread_t th[16];
         for (int t = 0; t < n_threads; t++) pthread_create(&th[t], NULL, posix_univ_worker, &wargs[t]);
         for (int t = 0; t < n_threads; t++) pthread_join(th[t], NULL);
 #endif
-        /* Skip multi-GB HT compaction: mark exact seen_bits linearly in ~0.2s, leave shard arrays in place! */
         for (int t = 0; t < n_threads; t++) {
-            uint32_t base = wargs[t].base_idx;
-            uint32_t ln = wargs[t].local_n;
-            for (uint32_t k = 0; k < ln; k++) {
-                uint64_t vv = d->vals[base + k];
-                if (d->seen_bits_arr && vv < d->seen_lim) d->seen_bits_arr[vv >> 6] |= (1ULL << (vv & 63U));
-            }
-            total_valid += ln;
+            total_valid += wargs[t].local_n;
+            span_starts[n_spans] = wargs[t].base_idx;
+            span_lens[n_spans] = wargs[t].local_n;
+            n_spans++;
         }
         d->n = total_valid;
+        uint32_t nw_p = d->shm_bloom_words;
+        if (!d->bloom && total_valid > 0U) {
+            uint32_t max_w = (total_valid >= 200000000U) ? (1U << 26)
+                           : ((total_valid > 40000000U) ? (1U << 24)
+                           : ((total_valid > 4000000U) ? (1U << 23) : (1U << 21)));
+            uint64_t want_b = (uint64_t)total_valid * 14ULL;
+            if (want_b < (1ULL << 18)) want_b = (1ULL << 18);
+            nw_p = 4096U;
+            while ((uint64_t)nw_p * 64ULL < want_b && nw_p < max_w) nw_p <<= 1U;
+            d->bloom = (uint64_t *)calloc(nw_p, sizeof(uint64_t));
+            if (d->bloom) d->alloc_bytes += (uint64_t)nw_p * sizeof(uint64_t);
+            else nw_p = 0U;
+        }
+        uint32_t bm_m_p = (d->bloom && nw_p > 0U) ? (nw_p - 1U) : 0U;
+        UnivAccelArg fargs[16];
+        for (int t = 0; t < n_threads; t++) {
+            fargs[t].d = d;
+            fargs[t].tid = t;
+            fargs[t].n_threads = n_threads;
+            fargs[t].pa_end = pa_end;
+            fargs[t].shard_base = wargs[t].base_idx;
+            fargs[t].shard_len = wargs[t].local_n;
+            fargs[t].ht_start = 0U;
+            fargs[t].ht_count = 0U;
+            fargs[t].bm_mask = bm_m_p;
+        }
+#ifdef _WIN32
+        HANDLE fth[16];
+        for (int t = 0; t < n_threads; t++) fth[t] = CreateThread(NULL, 0, win_fin_worker, &fargs[t], 0, NULL);
+        WaitForMultipleObjects((DWORD)n_threads, fth, TRUE, INFINITE);
+        for (int t = 0; t < n_threads; t++) CloseHandle(fth[t]);
+#else
+        pthread_t fth[16];
+        for (int t = 0; t < n_threads; t++) pthread_create(&fth[t], NULL, posix_fin_worker, &fargs[t]);
+        for (int t = 0; t < n_threads; t++) pthread_join(fth[t], NULL);
+#endif
+        if (d->bloom && bm_m_p > 0U) d->bloom_mask = bm_m_p;
     }
 
-    /* Extract compact high-yield divisor array `scan_vals` (~1.2M items: 400k <=23b + 800k 24..34b) */
-    uint32_t max_udiv = d->shm_scan_cap > 0U ? d->shm_scan_cap : 1200000U;
+    /* Extract compact high-yield divisor array `scan_vals` (12M on >=500M U, 6M on >=200M U, 1.5M otherwise) */
+    uint32_t max_udiv = d->shm_scan_cap > 0U ? d->shm_scan_cap : ((d->cap >= 500000000U) ? 12000000U : ((d->cap >= 200000000U) ? 6000000U : 1500000U));
     if (!d->scan_vals) {
         d->scan_vals = (uint64_t *)malloc(sizeof(uint64_t) * max_udiv);
         d->scan_costs = (uint8_t *)malloc(sizeof(uint8_t) * max_udiv);
@@ -895,20 +1222,30 @@ static void _populate_univ_bigdict(BigDict *d, int n_threads) {
         uint32_t lim_lo = max_udiv / 3U;
         uint32_t lim_mid = max_udiv - lim_lo;
         uint32_t cnt_lo = 0, cnt_mid = 0, out_u = 0;
-        for (uint32_t k = 1; k < cap && out_u < max_udiv; k++) {
-            uint64_t v = d->vals[k];
-            if (v <= 1ULL) continue;
-            int bl = bl64(v);
-            if (bl <= 23 && cnt_lo < lim_lo) {
-                d->scan_vals[out_u] = v;
-                d->scan_costs[out_u] = meta_cost(d->meta[k]);
-                cnt_lo++; out_u++;
-            } else if (bl >= 24 && bl <= 34 && cnt_mid < lim_mid) {
-                d->scan_vals[out_u] = v;
-                d->scan_costs[out_u] = meta_cost(d->meta[k]);
-                cnt_mid++; out_u++;
+        uint32_t stale_lo = 0U;
+        for (int sp_i = 0; sp_i < n_spans && out_u < max_udiv; sp_i++) {
+            uint32_t sb = span_starts[sp_i];
+            uint32_t sl = span_lens[sp_i];
+            for (uint32_t off = 0U; off < sl && out_u < max_udiv; off++) {
+                uint64_t v = d->vals[sb + off];
+                if (v <= 1ULL) continue;
+                int bl = bl64(v);
+                if (bl <= 23 && cnt_lo < lim_lo) {
+                    d->scan_vals[out_u] = v;
+                    d->scan_costs[out_u] = meta_cost(d->meta[sb + off]);
+                    cnt_lo++; out_u++;
+                    stale_lo = 0U;
+                } else if (bl >= 24 && bl <= 34 && cnt_mid < lim_mid) {
+                    d->scan_vals[out_u] = v;
+                    d->scan_costs[out_u] = meta_cost(d->meta[sb + off]);
+                    cnt_mid++; out_u++;
+                } else if (cnt_mid >= lim_mid) {
+                    stale_lo++;
+                    if (stale_lo >= 2000000U) break;
+                }
+                if (cnt_lo >= lim_lo && cnt_mid >= lim_mid) break;
             }
-            if (cnt_lo >= lim_lo && cnt_mid >= lim_mid) break;
+            if ((cnt_lo >= lim_lo && cnt_mid >= lim_mid) || (cnt_mid >= lim_mid && stale_lo >= 2000000U)) break;
         }
         if (out_u > 1U) {
             SortPair *sp_u = (SortPair *)malloc((size_t)out_u * sizeof(SortPair));
@@ -930,15 +1267,52 @@ static void _populate_univ_bigdict(BigDict *d, int n_threads) {
     bd_finalize_accel(d, 0);
 }
 
+EXPORT void* fe_univ_alloc_shared(uint32_t cap, uint32_t ht_pow);
+EXPORT uint32_t fe_univ_populate_shared(void *p, int n_threads);
+
 /*
  * Global Parent-Shared Read-Only Universal `{1}` Dictionary built across `n_threads`
  * lock-free sharded OS threads (~6 M nodes/sec!).
  */
 EXPORT void* fe_univ_create(uint32_t cap, uint32_t ht_pow, int n_threads) {
-    BigDict *d = alloc_bigdict(cap, ht_pow, (1ULL << 61));
+#ifndef _WIN32
+    /* On POSIX, map >=8M Universal U in a single MADV_HUGEPAGE MAP_SHARED arena so
+       both hugepages and multi-threaded HT clearing prevent 4KB TLB stalls. */
+    if (cap >= 8000000U) {
+        void *shm_u = fe_univ_alloc_shared(cap, ht_pow);
+        if (shm_u) {
+            fe_univ_populate_shared(shm_u, n_threads);
+            return shm_u;
+        }
+    }
+#endif
+    BigDict *d = alloc_bigdict_ex(cap, ht_pow, (1ULL << 61), 1);
     if (!d) return NULL;
+    int nt = n_threads < 1 ? 1 : (n_threads > 16 ? 16 : n_threads);
+    size_t ht_words = (size_t)(1ULL << (d->shard_shift + 6U));
+    if (nt > 1 && ht_words >= 65536U) {
+        UnivAccelArg hargs[16];
+        size_t hchunk = ht_words / (size_t)nt;
+        for (int t = 0; t < nt; t++) {
+            hargs[t].d = d;
+            hargs[t].ht_start = (size_t)t * hchunk;
+            hargs[t].ht_count = (t == nt - 1) ? (ht_words - (size_t)t * hchunk) : hchunk;
+        }
+#ifdef _WIN32
+        HANDLE hth[16];
+        for (int t = 0; t < nt; t++) hth[t] = CreateThread(NULL, 0, win_ht_clear_worker, &hargs[t], 0, NULL);
+        WaitForMultipleObjects((DWORD)nt, hth, TRUE, INFINITE);
+        for (int t = 0; t < nt; t++) CloseHandle(hth[t]);
+#else
+        pthread_t hth[16];
+        for (int t = 0; t < nt; t++) pthread_create(&hth[t], NULL, posix_ht_clear_worker, &hargs[t]);
+        for (int t = 0; t < nt; t++) pthread_join(hth[t], NULL);
+#endif
+    } else {
+        memset(d->ht, 0xFF, ht_words * sizeof(int32_t));
+    }
     d->shm_ready = 1;
-    _populate_univ_bigdict(d, n_threads);
+    _populate_univ_bigdict(d, nt);
     return d;
 }
 
@@ -947,17 +1321,21 @@ EXPORT void* fe_univ_alloc_shared(uint32_t cap, uint32_t ht_pow) {
     (void)cap; (void)ht_pow;
     return NULL;
 #else
-    if (cap > 420000000U) cap = 420000000U;
+    if (cap > 800000000U) cap = 800000000U;
     if (ht_pow < 12U) ht_pow = 12U;
-    while ((1ULL << ht_pow) < (uint64_t)cap * 2ULL && ht_pow < 31U) ht_pow++;
+    while ((1ULL << ht_pow) < (uint64_t)cap * 2ULL && ht_pow < 30U) ht_pow++;
+    while ((1ULL << ht_pow) < (uint64_t)cap + ((uint64_t)cap >> 1) && ht_pow < 31U) ht_pow++;
     uint64_t ht_size = 1ULL << ht_pow;
     uint32_t sbits = 24U;
-    if (cap >= 20000000U) sbits = 28U;
+    if (cap >= 200000000U) sbits = 31U;
+    else if (cap >= 20000000U) sbits = 28U;
     else if (cap >= 6000000U) sbits = 27U;
     else if (cap >= 1500000U) sbits = 26U;
     size_t seen_words = (size_t)1ULL << (sbits - 6U);
-    uint32_t max_udiv = (cap >= 200000000U) ? 2400000U : 1200000U;
-    uint32_t blm_words = (cap > 40000000U) ? (1U << 24) : (1U << 21);
+    uint32_t max_udiv = (cap >= 500000000U) ? 12000000U : ((cap >= 200000000U) ? 6000000U : 1500000U);
+    uint32_t blm_words = (cap >= 200000000U) ? (1U << 26)
+                       : ((cap > 40000000U) ? (1U << 24)
+                       : ((cap > 4000000U) ? (1U << 23) : (1U << 21)));
 
     size_t sz_hd = (sizeof(BigDict) + 63ULL) & ~63ULL;
     size_t sz_sb = (seen_words * sizeof(uint64_t) + 63ULL) & ~63ULL;
@@ -1005,13 +1383,34 @@ EXPORT void* fe_univ_alloc_shared(uint32_t cap, uint32_t ht_pow) {
 EXPORT uint32_t fe_univ_populate_shared(void *p, int n_threads) {
     BigDict *d = (BigDict *)p;
     if (!d || d->shm_bytes == 0) return 0U;
-    size_t sz_h = (size_t)(1ULL << (d->shard_shift + 6U)) * sizeof(int32_t);
-    memset(d->ht, 0xFF, sz_h);
+    int nt = n_threads < 1 ? 1 : (n_threads > 16 ? 16 : n_threads);
+    size_t ht_words = (size_t)(1ULL << (d->shard_shift + 6U));
+    if (nt > 1 && ht_words >= 65536U) {
+        UnivAccelArg hargs[16];
+        size_t hchunk = ht_words / (size_t)nt;
+        for (int t = 0; t < nt; t++) {
+            hargs[t].d = d;
+            hargs[t].ht_start = (size_t)t * hchunk;
+            hargs[t].ht_count = (t == nt - 1) ? (ht_words - (size_t)t * hchunk) : hchunk;
+        }
+#ifdef _WIN32
+        HANDLE hth[16];
+        for (int t = 0; t < nt; t++) hth[t] = CreateThread(NULL, 0, win_ht_clear_worker, &hargs[t], 0, NULL);
+        WaitForMultipleObjects((DWORD)nt, hth, TRUE, INFINITE);
+        for (int t = 0; t < nt; t++) CloseHandle(hth[t]);
+#else
+        pthread_t hth[16];
+        for (int t = 0; t < nt; t++) pthread_create(&hth[t], NULL, posix_ht_clear_worker, &hargs[t]);
+        for (int t = 0; t < nt; t++) pthread_join(hth[t], NULL);
+#endif
+    } else {
+        memset(d->ht, 0xFF, ht_words * sizeof(int32_t));
+    }
     if (d->bloom && d->shm_bloom_words > 0U) {
         memset(d->bloom, 0, (size_t)d->shm_bloom_words * sizeof(uint64_t));
         d->bloom_mask = 0U;
     }
-    _populate_univ_bigdict(d, n_threads);
+    _populate_univ_bigdict(d, nt);
 #ifdef _WIN32
     d->shm_ready = 1;
 #else
@@ -1243,25 +1642,33 @@ EXPORT void* fe_local_create(
                 }
             }
         }
-        for (int32_t ri = (int32_t)nr - 1; ri >= 0 && d->n < cap; ri--) {
-            uint32_t ia = reps[ri];
-            uint64_t a = d->vals[ia]; uint8_t ca = meta_cost(d->meta[ia]);
-            for (int32_t rj = 0; rj <= ri && d->n < cap; rj++) {
-                uint32_t ib = reps[rj];
-                uint64_t b = d->vals[ib]; uint8_t cb = meta_cost(d->meta[ib]);
-                uint16_t raw_nc = (uint16_t)ca + (uint16_t)cb + 1U;
-                if (raw_nc > l2_max) continue;
-                uint8_t nc = (uint8_t)raw_nc;
-                u128 p = (u128)a * (u128)b;
-                if (p <= (u128)vl) bd_add(d, (uint64_t)p, ia, ib, OP_MUL, nc, 1);
-                u128 s = (u128)a + (u128)b;
-                if (s <= (u128)vl) bd_add(d, (uint64_t)s, ia, ib, OP_ADD, nc, 1);
-                if (a != b) {
-                    uint64_t hi = a > b ? a : b, lo = a > b ? b : a;
-                    uint32_t phi = a > b ? ia : ib, plo = a > b ? ib : ia;
-                    bd_add(d, hi - lo, phi, plo, OP_SUB, nc, 1);
+        /* Progressive cost-shell admission so clean low-cost anchors fill buckets before deep pairs */
+        static const uint16_t shell_hi[3] = {10U, 13U, 64U};
+        uint16_t shell_lo = 0U;
+        for (int sh_i = 0; sh_i < 3 && d->n < cap; sh_i++) {
+            uint16_t s_hi = (sh_i == 2) ? l2_max : shell_hi[sh_i];
+            for (int32_t ri = (int32_t)nr - 1; ri >= 0 && d->n < cap; ri--) {
+                uint32_t ia = reps[ri];
+                uint64_t a = d->vals[ia]; uint8_t ca = meta_cost(d->meta[ia]);
+                if ((uint16_t)ca >= s_hi) continue;
+                for (int32_t rj = 0; rj <= ri && d->n < cap; rj++) {
+                    uint32_t ib = reps[rj];
+                    uint64_t b = d->vals[ib]; uint8_t cb = meta_cost(d->meta[ib]);
+                    uint16_t raw_nc = (uint16_t)ca + (uint16_t)cb + 1U;
+                    if (raw_nc < shell_lo || raw_nc > s_hi) continue;
+                    uint8_t nc = (uint8_t)raw_nc;
+                    u128 p = (u128)a * (u128)b;
+                    if (p <= (u128)vl) bd_add(d, (uint64_t)p, ia, ib, OP_MUL, nc, 1);
+                    u128 s = (u128)a + (u128)b;
+                    if (s <= (u128)vl) bd_add(d, (uint64_t)s, ia, ib, OP_ADD, nc, 1);
+                    if (a != b) {
+                        uint64_t hi = a > b ? a : b, lo = a > b ? b : a;
+                        uint32_t phi = a > b ? ia : ib, plo = a > b ? ib : ia;
+                        bd_add(d, hi - lo, phi, plo, OP_SUB, nc, 1);
+                    }
                 }
             }
+            shell_lo = s_hi + 1U;
         }
         free(reps);
     }
@@ -1548,8 +1955,8 @@ EXPORT int fe_two_pointer_s(
             if (Ks > 0) {
                 int g_est = 0;
                 if (g > 0) {
-                    if (bd_seen_has(d, g)) g_est = 4;
-                    else if (u && bd_seen_has(u, g)) g_est = 5;
+                    if (bd_may_have_fast(d, g)) g_est = 4;
+                    else if (u && g < (1ULL << 46) && bd_may_have_fast(u, g)) g_est = 5;
                     else g_est = bl64(g) / 3 + 2;
                 }
                 int m2 = pair_c + g_est;
@@ -1690,8 +2097,8 @@ EXPORT int fe_batch_sweep(
         if (Ks > 0) { \
             int _ge = 0; \
             if (_g > 0ULL) { \
-                if (bd_seen_has(d, _g)) _ge = 4; \
-                else if (u && bd_seen_has(u, _g)) _ge = 5; \
+                if (bd_may_have_fast(d, _g)) _ge = 4; \
+                else if (u && _g < (1ULL << 46) && bd_may_have_fast(u, _g)) _ge = 5; \
                 else _ge = bl64(_g) / 3 + 2; \
             } \
             int _m2 = (PCOST) + _ge; \
@@ -1777,16 +2184,11 @@ typedef struct { uint64_t a, qq, prod, gap; int32_t sc; uint8_t sgn; } AncHit;
 
 static inline int anc_gap_cost(const BigDict *d, const BigDict *u, uint64_t g) {
     if (g == 0ULL) return 0;
-    if (d->seen_bits_arr && g < d->seen_lim) {
-        if (bd_seen_has(d, g)) {
-            int32_t id = bd_find(d, g);
-            if (id >= 0) return (int)meta_cost(d->meta[id]) + 1;
-        }
-    } else if (g < (1ULL << 38)) {
+    if (g < (1ULL << 40) && bd_may_have_fast(d, g)) {
         int32_t id = bd_find(d, g);
         if (id >= 0) return (int)meta_cost(d->meta[id]) + 1;
     }
-    if (u && bd_seen_has(u, g)) {
+    if (u && g < (1ULL << 46) && bd_may_have_fast(u, g)) {
         int32_t iu = bd_find(u, g);
         if (iu >= 0) return (int)meta_cost(u->meta[iu]) + 3;
     }
@@ -2128,9 +2530,25 @@ EXPORT void fe_act_pairs_free(void *p) {
     free(ap);
 }
 
-EXPORT void* fe_act_pairs_create(const uint64_t *act, int na, uint64_t vl) {
-    if (!act || na < 2 || vl < 2ULL) return NULL;
+static int ap_cmp_u64(const void *a, const void *b) {
+    uint64_t va = *(const uint64_t *)a, vb = *(const uint64_t *)b;
+    return (va < vb) ? -1 : (va > vb) ? 1 : 0;
+}
+
+EXPORT void* fe_act_pairs_create(const uint64_t *act_in, int na, uint64_t vl) {
+    if (!act_in || na < 2 || vl < 2ULL) return NULL;
     if (na > 220) na = 220;
+    uint64_t act[220];
+    memcpy(act, act_in, (size_t)na * sizeof(uint64_t));
+    qsort(act, (size_t)na, sizeof(uint64_t), ap_cmp_u64);
+    int n_u = 0;
+    for (int i = 0; i < na; i++) {
+        if (act[i] > 0ULL && act[i] <= vl && (n_u == 0 || act[i] != act[n_u - 1])) {
+            act[n_u++] = act[i];
+        }
+    }
+    na = n_u;
+    if (na < 2) return NULL;
     uint32_t cap = (uint32_t)na * (uint32_t)na * 2U + 64U;
     ActPair *raw = (ActPair *)malloc((size_t)cap * sizeof(ActPair));
     if (!raw) return NULL;
@@ -2290,14 +2708,8 @@ EXPORT int fe_act_probe(
         uint64_t r = tgt % ev;
         if (q >= 2ULL) {
             int cq = -1;
-            if ((d->seen_bits_arr && q < d->seen_lim) || (u && u->seen_bits_arr && q < u->seen_lim)) {
-                if (bd_seen_has(d, q) || bd_seen_has(u, q)) {
-                    cq = lookup_cost_both(d, u, q);
-                }
-            }
-            if (cq < 0 && q >= (d->seen_bits_arr ? d->seen_lim : 0ULL) && q < (1ULL << 36)) {
-                int32_t id = bd_find(d, q);
-                if (id >= 0) cq = (int)meta_cost(d->meta[id]);
+            if ((q < (1ULL << 40) && bd_may_have_fast(d, q)) || (u && q < (1ULL << 46) && bd_may_have_fast(u, q))) {
+                cq = lookup_cost_both(d, u, q);
             }
             if (cq >= 0) {
                 int32_t gcost;
@@ -2315,14 +2727,8 @@ EXPORT int fe_act_probe(
             uint64_t q1 = q + 1ULL;
             uint64_t r2 = ev - r;
             int cq1 = -1;
-            if ((d->seen_bits_arr && q1 < d->seen_lim) || (u && u->seen_bits_arr && q1 < u->seen_lim)) {
-                if (bd_seen_has(d, q1) || bd_seen_has(u, q1)) {
-                    cq1 = lookup_cost_both(d, u, q1);
-                }
-            }
-            if (cq1 < 0 && q1 >= (d->seen_bits_arr ? d->seen_lim : 0ULL) && q1 < (1ULL << 36)) {
-                int32_t id = bd_find(d, q1);
-                if (id >= 0) cq1 = (int)meta_cost(d->meta[id]);
+            if ((q1 < (1ULL << 40) && bd_may_have_fast(d, q1)) || (u && q1 < (1ULL << 46) && bd_may_have_fast(u, q1))) {
+                cq1 = lookup_cost_both(d, u, q1);
             }
             if (cq1 >= 0) {
                 int32_t gcost;
@@ -2372,7 +2778,7 @@ EXPORT int fe_act_probe(
                 }
                 int32_t g_est = 0;
                 if (g > 0ULL) {
-                    if (bd_seen_has(d, g) || bd_seen_has(u, g)) g_est = 4;
+                    if (bd_may_have_fast(d, g) || (u && g < (1ULL << 46) && bd_may_have_fast(u, g))) g_est = 4;
                     else g_est = bl64(g) / 3 + 4;
                 }
                 int32_t sc = 2 + (int32_t)d->scan_costs[j] + g_est;
@@ -2619,11 +3025,11 @@ static inline uint64_t vb_hash_arr(const uint64_t *arr, int n) {
 static inline double vb_dict_cost(const BigDict *d, const BigDict *u, uint64_t x) {
     if (x == 0ULL) return 1e9;
     if (d) {
-        int32_t id = bd_find(d, x);
+        int32_t id = bd_find_bloom(d, x);
         if (id >= 0) return 1.5 + 1.0 * (double)meta_cost(d->meta[id]);
     }
     if (u && x < (1ULL << 46)) {
-        int32_t iu = bd_find(u, x);
+        int32_t iu = bd_find_bloom(u, x);
         if (iu >= 0) return 2.5 + 1.0 * (double)meta_cost(u->meta[iu]);
     }
     return 1e9;
@@ -3227,16 +3633,11 @@ static inline int bidir_gap_cost(
 ) {
     if (g == 0ULL) return 0;
     if (act_vals && n_act > 0 && act_bsearch_has(act_vals, n_act, g)) return 1;
-    if (d->seen_bits_arr && g < d->seen_lim) {
-        if (bd_seen_has(d, g)) {
-            int32_t id = bd_find(d, g);
-            if (id >= 0) return (int)meta_cost(d->meta[id]) + 1;
-        }
-    } else if (g < (1ULL << 36)) {
+    if (g < (1ULL << 40) && bd_may_have_fast(d, g)) {
         int32_t id = bd_find(d, g);
         if (id >= 0) return (int)meta_cost(d->meta[id]) + 1;
     }
-    if (u && bd_seen_has(u, g)) {
+    if (u && g < (1ULL << 46) && bd_may_have_fast(u, g)) {
         int32_t iu = bd_find(u, g);
         if (iu >= 0) return (int)meta_cost(u->meta[iu]) + 3;
     }
@@ -3319,7 +3720,9 @@ EXPORT int fe_bidir_probe(
                 uint16_t ri = d->p2_ri[idx], rj = d->p2_rj[idx];
                 uint64_t gq = (t2 >= pv) ? (t2 - pv) : (pv - t2);
                 if (gq >= (1ULL << 25)) {
-                    if (gq >= (1ULL << 36) || bd_find(d, gq) < 0) continue;
+                    int has_gq = (gq < (1ULL << 38) && bd_find_bloom(d, gq) >= 0)
+                              || (u && gq < (1ULL << 44) && bd_find_bloom(u, gq) >= 0);
+                    if (!has_gq) continue;
                 }
                 uint8_t sgq = (t2 >= pv) ? 1 : 0;
                 int gcost = bidir_gap_cost(d, u, act_vals, n_act, gq);
@@ -3384,8 +3787,10 @@ EXPORT int fe_bidir_probe(
                     }
                     if (q < (1ULL << 18)) continue;
                     if (r >= (1ULL << 22)) {
-                        if (!(act_vals && n_act > 0 && act_bsearch_has(act_vals, n_act, r)) &&
-                            (r >= (1ULL << 36) || bd_find(d, r) < 0)) continue;
+                        int has_r = (act_vals && n_act > 0 && act_bsearch_has(act_vals, n_act, r))
+                                 || (r < (1ULL << 38) && bd_find_bloom(d, r) >= 0)
+                                 || (u && r < (1ULL << 44) && bd_find_bloom(u, r) >= 0);
+                        if (!has_r) continue;
                     }
                     int rc = bidir_gap_cost(d, u, act_vals, n_act, r);
                     uint32_t pos = p2_lower_bound(d, q);
@@ -3396,7 +3801,10 @@ EXPORT int fe_bidir_probe(
                         uint16_t ri = d->p2_ri[idx], rj = d->p2_rj[idx];
                         uint64_t gq = (q >= pv) ? (q - pv) : (pv - q);
                         if (gq >= (1ULL << 22)) {
-                            if (gq >= (1ULL << 36) || bd_find(d, gq) < 0) continue;
+                            int has_gq = (act_vals && n_act > 0 && act_bsearch_has(act_vals, n_act, gq))
+                                      || (gq < (1ULL << 38) && bd_find_bloom(d, gq) >= 0)
+                                      || (u && gq < (1ULL << 44) && bd_find_bloom(u, gq) >= 0);
+                            if (!has_gq) continue;
                         }
                         uint8_t sgq = (q >= pv) ? 1 : 0;
                         int gcq = bidir_gap_cost(d, u, act_vals, n_act, gq);
@@ -3612,23 +4020,15 @@ static inline int db_rem_cost_fast(
     const BigDict *d, const BigDict *u, const uint64_t *act, int n_act, uint64_t r, int max_c
 ) {
     if (r == 0ULL) return 0;
-    if (act && n_act > 0 && act_bsearch_has(act, n_act, r)) return 0;
-    if (d->seen_bits_arr && r < d->seen_lim) {
-        if (bd_seen_has(d, r)) {
-            int32_t id = bd_find(d, r);
-            if (id >= 0) {
-                int c = db_marg_cost(r, (int)meta_cost(d->meta[id]));
-                return (c <= max_c) ? c : -1;
-            }
-        }
-    } else if (r < (1ULL << 36)) {
+    if (act && n_act > 0 && r >= act[0] && r <= act[n_act - 1] && act_bsearch_has(act, n_act, r)) return 0;
+    if (r < (1ULL << 36) && bd_bloom_may_have(d, r)) {
         int32_t id = bd_find(d, r);
         if (id >= 0) {
             int c = db_marg_cost(r, (int)meta_cost(d->meta[id]));
             return (c <= max_c) ? c : -1;
         }
     }
-    if (u && bd_seen_has(u, r)) {
+    if (u && r < (1ULL << 42) && bd_bloom_may_have(u, r)) {
         int32_t iu = bd_find(u, r);
         if (iu >= 0) {
             int c = db_marg_cost(r, (int)meta_cost(u->meta[iu]) + 2);
@@ -3699,20 +4099,20 @@ static void db_ensure_pools(BigDict *d) {
                     if (e2 <= lo2) continue;
                     uint32_t span = e2 - lo2;
                     int q_got = 0, q_cap = quotas[ri];
-                    /* Pass 1: ALWAYS capture ultra-cheap multipliers (cost <= 6) across the full band */
+                    /* Pass 1: ALWAYS capture ultra-cheap multipliers (cost <= 7) across the full band */
                     for (uint32_t i = lo2; i < e2 && q_got < q_cap && nm2 < 2180; i++) {
                         int rc = (int)d->scan_costs[i];
-                        if (rc <= 6) {
+                        if (rc <= 7) {
                             m2[nm2++] = (DBMul){d->scan_vals[i], (uint8_t)db_marg_cost(d->scan_vals[i], rc)};
                             q_got++;
                         }
                     }
-                    /* Pass 2: Strided sampling across cost 7..9 so coverage spans the whole bit range */
+                    /* Pass 2: Strided sampling across cost 8..9 so coverage spans the whole bit range */
                     if (q_got < q_cap && nm2 < 2180) {
                         uint32_t step = (span > 2400U) ? (span / 2400U) : 1U;
                         for (uint32_t i = lo2; i < e2 && q_got < q_cap && nm2 < 2180; i += step) {
                             int rc = (int)d->scan_costs[i];
-                            if (rc > 6 && rc <= 9) {
+                            if (rc > 7 && rc <= 9) {
                                 m2[nm2++] = (DBMul){d->scan_vals[i], (uint8_t)db_marg_cost(d->scan_vals[i], rc)};
                                 q_got++;
                             }
@@ -3799,8 +4199,9 @@ static void db_try_terminate(
         }
     }
     /* ActP2 Meet-in-the-Middle: val = act[ai] * q +- rem where q in active / D / U */
-    if (act && n_act > 0 && val >= 200ULL) {
+    if (act && n_act > 0 && val >= 200ULL && (depth <= 2 || *best_sc == 9999 || (int)g + 3 < *best_sc)) {
         int lim_sc = (*best_sc < 9999) ? (*best_sc + 1) : 9999;
+        uint64_t act_lo = act[0], act_hi = act[n_act - 1];
         if ((int)g + 1 < lim_sc && (depth <= 3 || (int)g + 2 <= lim_sc)) {
             for (int ai = 0; ai < n_act; ai++) {
                 uint64_t a = act[ai];
@@ -3809,9 +4210,10 @@ static void db_try_terminate(
                 uint64_t half_a = a >> 1;
                 uint64_t r_lim = (half_a < 64ULL) ? half_a : 64ULL;
                 if (q >= 2ULL && (r <= r_lim ||
-                    bd_seen_has(d, r) ||
-                    act_bsearch_has(act, n_act, r))) {
-                    int qc = act_bsearch_has(act, n_act, q) ? 0 : lookup_cost_both(d, u, q);
+                    bd_bloom_may_have(d, r) ||
+                    (u && r < (1ULL << 42) && bd_bloom_may_have(u, r)) ||
+                    (r >= act_lo && r <= act_hi && act_bsearch_has(act, n_act, r)))) {
+                    int qc = (q >= act_lo && q <= act_hi && act_bsearch_has(act, n_act, q)) ? 0 : lookup_cost_both(d, u, q);
                     if (qc >= 0) {
                         int rc0 = db_rem_cost_fast(d, u, act, n_act, r, 6);
                         if (rc0 >= 0) {
@@ -3828,9 +4230,10 @@ static void db_try_terminate(
                 if (r > 0ULL && (u128)a * (u128)(q + 1ULL) <= (u128)vl) {
                     uint64_t r2 = a - r, qp = q + 1ULL;
                     if (r2 <= r_lim ||
-                        bd_seen_has(d, r2) ||
-                        act_bsearch_has(act, n_act, r2)) {
-                        int qc = act_bsearch_has(act, n_act, qp) ? 0 : lookup_cost_both(d, u, qp);
+                        bd_bloom_may_have(d, r2) ||
+                        (u && r2 < (1ULL << 42) && bd_bloom_may_have(u, r2)) ||
+                        (r2 >= act_lo && r2 <= act_hi && act_bsearch_has(act, n_act, r2))) {
+                        int qc = (qp >= act_lo && qp <= act_hi && act_bsearch_has(act, n_act, qp)) ? 0 : lookup_cost_both(d, u, qp);
                         if (qc >= 0) {
                             int rc1 = db_rem_cost_fast(d, u, act, n_act, r2, 6);
                             if (rc1 >= 0) {
@@ -3899,12 +4302,14 @@ EXPORT int fe_deep_bidir(
     int nm1 = d->db_nm1;
     int nm2 = d->db_nm2;
 
-    enum { ARENA_CAP = 3072, HT_SZ = 8192, CAND_CAP = 6144 };
+    enum { ARENA_CAP = 4096, HT_SZ = 16384, CAND_CAP = 12288, CS_SZ = 16384 };
     DBNode *arena = (DBNode *)malloc((size_t)ARENA_CAP * sizeof(DBNode));
     int32_t *ht_idx = (int32_t *)malloc((size_t)HT_SZ * sizeof(int32_t));
     DBCand *cands = (DBCand *)malloc((size_t)CAND_CAP * sizeof(DBCand));
-    if (!arena || !ht_idx || !cands) {
-        free(arena); free(ht_idx); free(cands);
+    uint64_t *cs_vals = (uint64_t *)malloc((size_t)CS_SZ * sizeof(uint64_t));
+    int32_t *cs_cidx = (int32_t *)malloc((size_t)CS_SZ * sizeof(int32_t));
+    if (!arena || !ht_idx || !cands || !cs_vals || !cs_cidx) {
+        free(arena); free(ht_idx); free(cands); free(cs_vals); free(cs_cidx);
         return 0;
     }
     memset(ht_idx, 0xFF, (size_t)HT_SZ * sizeof(int32_t));
@@ -3925,6 +4330,7 @@ EXPORT int fe_deep_bidir(
     for (int depth = 0; depth < max_depth && n_cur > 0; depth++) {
         int nc = 0;
         int cutoff = (best_sc < 9999) ? (best_sc + 1) : 9999;
+        memset(cs_vals, 0, (size_t)CS_SZ * sizeof(uint64_t));
 
         #define ADD_CAND(PAR, NV, OPK, SGN, MULV, REMV, NG) do { \
             uint64_t _nv = (NV); \
@@ -3932,16 +4338,40 @@ EXPORT int fe_deep_bidir(
             if (_nv >= 2ULL && _nv < val && (int)_ng < cutoff) { \
                 uint32_t _h = (uint32_t)hash64(_nv) & (HT_SZ - 1U); \
                 int32_t _prev_best = 9999; \
-                for (uint32_t _pr = 0U; _pr < 32U; _pr++) { \
+                for (uint32_t _pr = 0U; _pr < HT_SZ; _pr++) { \
                     int32_t _ei = ht_idx[_h]; \
                     if (_ei < 0) break; \
                     if (arena[_ei].val == _nv) { _prev_best = (int32_t)arena[_ei].g_ops; break; } \
                     _h = (_h + 1U) & (HT_SZ - 1U); \
                 } \
-                if ((int32_t)_ng < _prev_best && nc < CAND_CAP) { \
-                    int32_t _est = (int32_t)_ng + ((bl64(_nv) * 3) >> 3); \
-                    if (act_vals && n_act > 0 && act_bsearch_has(act_vals, n_act, _nv)) _est = (int32_t)_ng; \
-                    cands[nc++] = (DBCand){(PAR), _nv, (MULV), (REMV), (uint8_t)(OPK), (uint8_t)(SGN), _ng, _est}; \
+                if ((int32_t)_ng < _prev_best) { \
+                    uint32_t _ch = (uint32_t)hash64(_nv) & (CS_SZ - 1U); \
+                    int32_t _upd_ci = -1; \
+                    int _skip_cur = 0; \
+                    for (uint32_t _pr = 0U; _pr < 64U; _pr++) { \
+                        uint64_t _cv = cs_vals[_ch]; \
+                        if (_cv == 0ULL) { \
+                            if (nc < CAND_CAP) { \
+                                cs_vals[_ch] = _nv; \
+                                cs_cidx[_ch] = nc; \
+                                _upd_ci = nc++; \
+                            } else { _skip_cur = 1; } \
+                            break; \
+                        } \
+                        if (_cv == _nv) { \
+                            int32_t _eci = cs_cidx[_ch]; \
+                            if (_ng < cands[_eci].g_ops) { _upd_ci = _eci; } \
+                            else { _skip_cur = 1; } \
+                            break; \
+                        } \
+                        _ch = (_ch + 1U) & (CS_SZ - 1U); \
+                    } \
+                    if (!_skip_cur && (_upd_ci >= 0 || nc < CAND_CAP)) { \
+                        int32_t _wci = (_upd_ci >= 0) ? _upd_ci : nc++; \
+                        int32_t _est = (int32_t)_ng + ((bl64(_nv) * 3) >> 3); \
+                        if (act_vals && n_act > 0 && act_bsearch_has(act_vals, n_act, _nv)) _est = (int32_t)_ng; \
+                        cands[_wci] = (DBCand){(PAR), _nv, (MULV), (REMV), (uint8_t)(OPK), (uint8_t)(SGN), _ng, _est}; \
+                    } \
                 } \
             } \
         } while (0)
@@ -3977,7 +4407,8 @@ EXPORT int fe_deep_bidir(
 
             /* B. Cheap small multipliers <= 4096 */
             if (m1 && nm1 > 0) {
-                for (int mi = 0; mi < nm1; mi++) {
+                int nm1_lim = (depth <= 1 || bi < 32 || nm1 <= 256) ? nm1 : 256;
+                for (int mi = 0; mi < nm1_lim; mi++) {
                     uint64_t m = m1[mi].v;
                     uint8_t cm = m1[mi].c;
                     if (m >= val || (int)g + (int)cm + 2 >= cutoff) continue;
@@ -3994,25 +4425,30 @@ EXPORT int fe_deep_bidir(
                 }
             }
 
-            /* C. Balanced 13..30b cheap divisors filtered by active / <=512 / seen_bits */
-            if (m2 && nm2 > 0 && val > (1ULL << 15) && (depth <= 1 || bi < 48)) {
-                int m2_step = (depth == 0) ? 1 : ((depth == 1 && nm2 > 1400) ? 2 : (depth <= 1 ? 1 : 2));
-                for (int mi = 0; mi < nm2; mi += m2_step) {
+            /* C. Balanced 13..30b cheap divisors filtered by active / <=512 / Bloom(D, U) */
+            if (m2 && nm2 > 0 && val > (1ULL << 15) && (depth <= 1 || bi < 36)) {
+                int m2_step = (depth == 0) ? 1 : ((depth == 1) ? 2 : 3);
+                int nm2_lim = (depth == 0) ? nm2 : ((bi < 24) ? (nm2 < 1200 ? nm2 : 1200) : (nm2 < 650 ? nm2 : 650));
+                uint64_t act_lo_c = (act_vals && n_act > 0) ? act_vals[0] : UINT64_MAX;
+                uint64_t act_hi_c = (act_vals && n_act > 0) ? act_vals[n_act - 1] : 0ULL;
+                for (int mi = 0; mi < nm2_lim; mi += m2_step) {
                     uint64_t m = m2[mi].v;
                     uint8_t cm = m2[mi].c;
                     if (m >= val || (int)g + (int)cm + 2 >= cutoff) continue;
                     uint64_t q = val / m, r = val % m;
                     if (q >= 2ULL && (r == 0ULL || r <= 512ULL ||
-                        bd_seen_has(d, r) ||
-                        (act_vals && n_act > 0 && act_bsearch_has(act_vals, n_act, r)))) {
+                        bd_bloom_may_have(d, r) ||
+                        (u && r < (1ULL << 42) && bd_bloom_may_have(u, r)) ||
+                        (act_vals && n_act > 0 && r >= act_lo_c && r <= act_hi_c && act_bsearch_has(act_vals, n_act, r)))) {
                         int rc0 = db_rem_cost_fast(d, u, act_vals, n_act, r, 7);
                         if (rc0 >= 0) ADD_CAND(ni, q, DB_KIND_MUL_REM, 1, m, r, g + cm + 1 + (r ? (rc0 + 1) : 0));
                     }
                     if (r > 0ULL && (u128)m * (u128)(q + 1ULL) <= (u128)vl) {
                         uint64_t r2 = m - r;
                         if (r2 <= 512ULL ||
-                            bd_seen_has(d, r2) ||
-                            (act_vals && n_act > 0 && act_bsearch_has(act_vals, n_act, r2))) {
+                            bd_bloom_may_have(d, r2) ||
+                            (u && r2 < (1ULL << 42) && bd_bloom_may_have(u, r2)) ||
+                            (act_vals && n_act > 0 && r2 >= act_lo_c && r2 <= act_hi_c && act_bsearch_has(act_vals, n_act, r2))) {
                             int rc1 = db_rem_cost_fast(d, u, act_vals, n_act, r2, 7);
                             if (rc1 >= 0) ADD_CAND(ni, q + 1ULL, DB_KIND_MUL_REM, 0, m, r2, g + cm + 1 + rc1 + 1);
                         }
@@ -4047,7 +4483,7 @@ EXPORT int fe_deep_bidir(
             uint64_t v = cands[ci].val;
             uint32_t h = (uint32_t)hash64(v) & (HT_SZ - 1U);
             int dup_better = 0;
-            for (uint32_t pr = 0U; pr < 32U; pr++) {
+            for (uint32_t pr = 0U; pr < HT_SZ; pr++) {
                 int32_t ei = ht_idx[h];
                 if (ei < 0) break;
                 if (arena[ei].val == v) {
@@ -4088,7 +4524,7 @@ EXPORT int fe_deep_bidir(
                     uint64_t v = cands[ci].val;
                     uint32_t h = (uint32_t)hash64(v) & (HT_SZ - 1U);
                     int dup_better = 0;
-                    for (uint32_t pr = 0U; pr < 32U; pr++) {
+                    for (uint32_t pr = 0U; pr < HT_SZ; pr++) {
                         int32_t ei = ht_idx[h];
                         if (ei < 0) break;
                         if (arena[ei].val == v) {
@@ -4120,6 +4556,7 @@ EXPORT int fe_deep_bidir(
         memcpy(cur_beam, nxt_beam, (size_t)n_nxt * sizeof(int32_t));
         n_cur = n_nxt;
     }
+    free(cs_vals); free(cs_cidx);
 
     /* Sort hits ascending by score */
     for (int i = 1; i < nh; i++) {
@@ -4303,7 +4740,7 @@ EXPORT int fe_steiner_bridges(
             uint64_t df = cands[j].q - q1;
             int df_c = 0;
             if (df > 0ULL) {
-                int lc = lookup_cost_both(d, NULL, df);
+                int lc = bd_may_have_fast(d, df) ? lookup_cost_both(d, NULL, df) : -1;
                 if (lc >= 0) df_c = db_marg_cost(df, lc) + 1;
                 else if (df <= 256ULL) df_c = bl64(df) / 2 + 3;
                 else continue;
@@ -4449,7 +4886,7 @@ EXPORT int fe_find_shared_muls(
                 if (prod > vl128) continue;
                 uint64_t pv = (uint64_t)prod;
                 uint64_t r = (tv >= pv) ? (tv - pv) : (pv - tv);
-                if (r == 0ULL || r <= 64ULL || (bd_seen_has(d, r) && r <= (mv >> 4))) {
+                if (r == 0ULL || r <= 64ULL || (bd_may_have_fast(d, r) && r <= (mv >> 4))) {
                     int rc = (r == 0ULL) ? 0 : bidir_gap_cost(d, NULL, NULL, 0, r);
                     if (r == 0ULL || rc <= 6) {
                         hits[nh++] = (SharedMulHit){mv, (uint16_t)ti, (int16_t)(qc + rc), mc};
@@ -4500,10 +4937,7 @@ EXPORT int fe_find_shared_muls(
                 uint64_t q = (tv + (mv >> 1)) / mv;
                 if (q < 2ULL || (u128)mv * (u128)q > vl128) continue;
                 int qc = -1;
-                if (bd_seen_has(d, q)) {
-                    int32_t iq = bd_find(d, q);
-                    if (iq >= 0) qc = (int)meta_cost(d->meta[iq]);
-                } else if (q < (1ULL << 34)) {
+                if (q < (1ULL << 42) && bd_may_have_fast(d, q)) {
                     int32_t iq = bd_find(d, q);
                     if (iq >= 0) qc = (int)meta_cost(d->meta[iq]);
                 }
@@ -4511,7 +4945,7 @@ EXPORT int fe_find_shared_muls(
                 if (qc < 0) continue;
                 uint64_t pv = mv * q;
                 uint64_t r = (tv >= pv) ? (tv - pv) : (pv - tv);
-                if (r == 0ULL || r <= 64ULL || (bd_seen_has(d, r) && r <= (mv >> 4))) {
+                if (r == 0ULL || r <= 64ULL || (bd_may_have_fast(d, r) && r <= (mv >> 4))) {
                     int rc = (r == 0ULL) ? 0 : bidir_gap_cost(d, NULL, NULL, 0, r);
                     if (r == 0ULL || rc <= 6) {
                         hits[nh++] = (SharedMulHit){mv, (uint16_t)ti, (int16_t)(qc + rc), mc};
@@ -4619,7 +5053,7 @@ def get_clib() -> Optional[ctypes.CDLL]:
                     flags + [c_path, "-o", tmp_so],
                     capture_output=True,
                     text=True,
-                    timeout=30,
+                    timeout=90,
                 )
                 if r_cc.returncode != 0:
                     raise RuntimeError(f"gcc failed (rc={r_cc.returncode}): {(r_cc.stderr or '').strip()[:500]}")
@@ -4866,7 +5300,7 @@ def init_universal_dict(
             _UNIV_BYTES = 0
             lib.fe_dict_free(old_ctx)
 
-        nt = n_threads if n_threads is not None else min(8, max(1, os.cpu_count() or 1))
+        nt = n_threads if n_threads is not None else min(16, max(1, os.cpu_count() or 1))
         cap = target_cap
         htp = target_pow
         while cap >= 2_000_000:
@@ -4885,7 +5319,7 @@ def init_universal_dict(
                     "c99": 1,
                 }
             cap = (cap * 2) // 3
-            if htp > 23 and (1 << (htp - 1)) >= cap * 2:
+            if htp > 23 and (1 << (htp - 1)) >= cap * 2 and ((1 << htp) >= cap + (cap >> 1) or htp < 31):
                 htp -= 1
 
     return {**prof, "univ_size": 0, "univ_gb": 0.0, "c99": 0}
@@ -4894,12 +5328,13 @@ def init_universal_dict(
 def release_universal_dict() -> None:
     """Free the global Universal Dictionary cleanly."""
     global _UNIV_CTX, _UNIV_CAP, _UNIV_SIZE, _UNIV_BYTES
-    if _UNIV_CTX is not None and _CLIB_CACHE is not None:
-        _CLIB_CACHE.fe_dict_free(_UNIV_CTX)
-    _UNIV_CTX = None
-    _UNIV_CAP = 0
-    _UNIV_SIZE = 0
-    _UNIV_BYTES = 0
+    with _UNIV_INIT_LOCK:
+        if _UNIV_CTX is not None and _CLIB_CACHE is not None:
+            _CLIB_CACHE.fe_dict_free(_UNIV_CTX)
+        _UNIV_CTX = None
+        _UNIV_CAP = 0
+        _UNIV_SIZE = 0
+        _UNIV_BYTES = 0
 
 
 def is_univ_ready() -> bool:
@@ -4966,7 +5401,7 @@ def prepare_shared_univ_arena(
                     "shared": 1,
                 }
             cap = (cap * 2) // 3
-            if htp > 23 and (1 << (htp - 1)) >= cap * 2:
+            if htp > 23 and (1 << (htp - 1)) >= cap * 2 and ((1 << htp) >= cap + (cap >> 1) or htp < 31):
                 htp -= 1
     return {**prof, "shared": 0}
 
@@ -4974,16 +5409,18 @@ def prepare_shared_univ_arena(
 def populate_shared_univ_arena(n_threads: Optional[int] = None) -> dict[str, int | float]:
     """Populate a previously pre-mapped MAP_SHARED Universal U arena across `n_threads`."""
     global _UNIV_SIZE, _UNIV_BYTES
-    if _UNIV_CTX is None:
-        return {"c99": 0, "univ_size": 0, "univ_gb": 0.0}
-    lib = get_clib()
-    if lib is None:
-        return {"c99": 0, "univ_size": 0, "univ_gb": 0.0}
-    nt = n_threads if n_threads is not None else min(4, max(1, (os.cpu_count() or 2) // 2))
-    n_out = int(lib.fe_univ_populate_shared(_UNIV_CTX, ctypes.c_int(nt)))
-    _UNIV_SIZE = n_out
-    _UNIV_BYTES = int(lib.fe_dict_bytes(_UNIV_CTX))
-    return {"c99": 1 if n_out > 0 else 0, "univ_size": _UNIV_SIZE, "univ_gb": _UNIV_BYTES / 1e9}
+    with _UNIV_INIT_LOCK:
+        ctx_snap = _UNIV_CTX
+        if ctx_snap is None:
+            return {"c99": 0, "univ_size": 0, "univ_gb": 0.0}
+        lib = get_clib()
+        if lib is None:
+            return {"c99": 0, "univ_size": 0, "univ_gb": 0.0}
+        nt = n_threads if n_threads is not None else min(4, max(1, (os.cpu_count() or 2) // 2))
+        n_out = int(lib.fe_univ_populate_shared(ctx_snap, ctypes.c_int(nt)))
+        _UNIV_SIZE = n_out
+        _UNIV_BYTES = int(lib.fe_dict_bytes(ctx_snap))
+        return {"c99": 1 if n_out > 0 else 0, "univ_size": _UNIV_SIZE, "univ_gb": _UNIV_BYTES / 1e9}
 
 
 # ---------------------------------------------------------------------------
@@ -5151,8 +5588,8 @@ class _PyDictBackend:
                 break
         hits_gap.sort(key=lambda x: (x[0], x[1]))
         hits_sc.sort(key=lambda x: (x[0], x[1]))
-        return [(a, b, prod, g, sg) for (_, _, a, b, g, sg) in hits_gap] + [
-            (a, b, prod, g, sg) for (_, _, a, b, g, sg) in hits_sc
+        return [(a, b, pr_v, g, sg) for (_, pr_v, a, b, g, sg) in hits_gap] + [
+            (a, b, pr_v, g, sg) for (_, pr_v, a, b, g, sg) in hits_sc
         ]
 
 
@@ -5184,14 +5621,33 @@ class DictEngine:
         cap = int(max_nodes if max_nodes is not None else self.profile["local_cap"])
         scan_cap = min(cap, int(self.profile["local_scan"]))
         p2_eff_cap = int(self.profile.get("p2_cap", 1_200_000))
-        if max_nodes is None and self.profile.get("mode") == "kaggle_high_ram" and detect_host_ram_gb()[1] < 11.0:
-            cap = min(cap, 12_000_000)
-            scan_cap = min(scan_cap, 4_000_000)
-            p2_eff_cap = min(p2_eff_cap, 12_000_000)
+        pb = int(per_bucket if per_bucket is not None else self.profile["per_bucket"])
+        is_auto_ram = isinstance(ram_gb, str) and ram_gb.strip().lower() == "auto"
+        if max_nodes is None and self.profile.get("mode") == "kaggle_high_ram":
+            avail_local_gb = detect_host_ram_gb()[1]
+            if avail_local_gb < 4.5:
+                cap = min(cap, 1_200_000)
+                scan_cap = min(scan_cap, 700_000)
+                p2_eff_cap = min(p2_eff_cap, 900_000)
+            elif avail_local_gb < 7.5:
+                cap = min(cap, 1_800_000)
+                scan_cap = min(scan_cap, 900_000)
+                p2_eff_cap = min(p2_eff_cap, 1_200_000)
+            elif is_auto_ram and avail_local_gb >= 12.5:
+                cap = max(cap, 16_000_000)
+                scan_cap = max(scan_cap, 4_000_000)
+                p2_eff_cap = max(p2_eff_cap, 8_000_000)
+                if per_bucket is None:
+                    pb = max(pb, 160_000)
+            elif is_auto_ram and avail_local_gb >= 8.0:
+                cap = max(cap, 12_000_000)
+                scan_cap = max(scan_cap, 3_000_000)
+                p2_eff_cap = max(p2_eff_cap, 6_000_000)
+                if per_bucket is None:
+                    pb = max(pb, 120_000)
         ht_pow = int(self.profile["local_ht_pow"])
         while (1 << ht_pow) < cap * 2 and ht_pow < 27:
             ht_pow += 1
-        pb = int(per_bucket if per_bucket is not None else self.profile["per_bucket"])
 
         self._caches: dict[bool, tuple[dict[int, Optional[tuple[str, int, int]]], dict[int, bool], dict[int, int]]] = {
             True: ({}, {}, {}),
@@ -5429,6 +5885,9 @@ class DictEngine:
             ctypes.byref(bp), ctypes.byref(op), ctypes.byref(cp)
         )
         if op.value <= 0:
+            self._node_cache[v] = None
+            return None
+        if src_ctx == self.univ_ctx and (ap.value <= 0 or ap.value > self.vl or bp.value <= 0 or bp.value > self.vl):
             self._node_cache[v] = None
             return None
         res = (_OP_MAP[op.value], ap.value, bp.value)
@@ -5686,13 +6145,15 @@ class DictEngine:
         """
         if len(active_sorted) < 2 or tgt <= 0 or tgt > self.vl:
             return []
-        if len(active_sorted) <= 220:
+        max_act_ap = 72 if fast else 128
+        if len(active_sorted) <= max_act_ap:
             act_sub = active_sorted
         else:
-            small_pw = [a for a in active_sorted if a <= 262144 or a in self.powers][:80]
+            pw_cap = max_act_ap // 3
+            small_pw = [a for a in active_sorted if a <= 262144 or a in self.powers][:pw_cap]
             sp_set = set(small_pw)
             rem_pool = [a for a in active_sorted if a not in sp_set]
-            rem_k = 220 - len(small_pw)
+            rem_k = max_act_ap - len(small_pw)
             mid_k = rem_k // 3
             tail_k = rem_k - mid_k
             tail_hi = rem_pool[-tail_k:] if tail_k > 0 else []
@@ -5779,7 +6240,7 @@ class DictEngine:
         return res[:K]
 
     def bidir_probe(
-        self, tgt: int, active_sorted: list[int], K: int = 12
+        self, tgt: int, active_sorted: list[int], K: int = 12, *, fast: bool = False
     ) -> list[tuple[int, int, int, int, int, int, int, int, int, int, int]]:
         """
         Simultaneous C99 Forward-P2 x Backward-Shift/Divisor Probe:
@@ -5792,6 +6253,10 @@ class DictEngine:
         cached = self._bidir_cache.get(c_key)
         if cached is not None:
             return cached[:K]
+        if fast:
+            cached_f = self._bidir_cache.get((tgt, self.univ_ctx is not None, True, tuple(act_full)))
+            if cached_f is not None:
+                return cached_f[:K]
 
         # Shift candidates: {0}, active hubs/non-powers, powers of 2 (<= 2^44), seeds, tiny smalls
         sh_vals: list[int] = [0]
@@ -5841,6 +6306,8 @@ class DictEngine:
         osgsh = (ctypes.c_int * Kq)()
         osc = (ctypes.c_int * Kq)()
         max_divs = int(self.profile.get("bidir_divs", 2000))
+        if fast:
+            max_divs = max(400, max_divs // 2)
         nh = int(
             self.clib.fe_bidir_probe(
                 self.ctx, self.univ_ctx, ctypes.c_uint64(tgt), ctypes.c_uint64(self.vl),
@@ -5858,7 +6325,8 @@ class DictEngine:
         ]
         if len(self._bidir_cache) >= 4096:
             self._bidir_cache.clear()
-        self._bidir_cache[c_key] = res
+        store_b_key = (tgt, self.univ_ctx is not None, True, tuple(act_full)) if fast else c_key
+        self._bidir_cache[store_b_key] = res
         return res[:K]
 
     def discover_bidir_hubs(self, targets: list[int], K: int = 6) -> list[int]:

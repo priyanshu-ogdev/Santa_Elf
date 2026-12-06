@@ -328,6 +328,14 @@ static bool run_r1_r2_passes(DAGState& st, std::chrono::steady_clock::time_point
             int ia = st.pos_map.find(st.ops[idx].a_val);
             int ib = st.pos_map.find(st.ops[idx].b_val);
             if ((ia < 0 || outdeg[ia] > 1) && (ib < 0 || outdeg[ib] > 1)) continue;
+            auto has_priv_parent = [&](int node_i) -> bool {
+                if (node_i < 0) return false;
+                int p1 = st.pos_map.find(st.ops[node_i].a_val);
+                int p2 = st.pos_map.find(st.ops[node_i].b_val);
+                return (p1 >= 0 && outdeg[p1] == 1) || (p2 >= 0 && outdeg[p2] == 1);
+            };
+            bool both_priv = (ia >= 0 && outdeg[ia] == 1 && ib >= 0 && outdeg[ib] == 1 && ia != ib);
+            if (!both_priv && !has_priv_parent(ia) && !has_priv_parent(ib)) continue;
             uint64_t T = st.ops[idx].val;
             for (size_t ci = 0; ci < avail.size() && avail[ci].second < idx; ++ci) {
                 uint64_t c = avail[ci].first;
@@ -458,18 +466,22 @@ static bool run_pass3_mitm_dag(DAGState& st, std::chrono::steady_clock::time_poi
                     uint64_t rem = (T >= prod) ? (T - prod) : (prod - T);
                     if (rem == 0) continue;
                     int hv = st.pos_map.find(rem);
+                    int hp = st.pos_map.find(prod);
+                    if (hp >= idx) continue;
                     if (hv < idx && hv != -1) {
                         DAGState cand = st;
                         cand.ops[idx] = (T > prod)
                             ? DAGState::Entry{T, prod, rem, 0}
                             : DAGState::Entry{T, prod, rem, 1};
-                        cand.ops.insert(cand.ops.begin() + idx, DAGState::Entry{prod, ra.rv, c, 2});
-                        cand.ops.insert(cand.ops.begin() + idx, DAGState::Entry{ra.rv, ra.oa, ra.ob, ra.op});
+                        if (hp == -1) {
+                            cand.ops.insert(cand.ops.begin() + idx, DAGState::Entry{prod, ra.rv, c, 2});
+                            cand.ops.insert(cand.ops.begin() + idx, DAGState::Entry{ra.rv, ra.oa, ra.ob, ra.op});
+                        }
                         if (cand.prune_and_topo() && cand.ops.size() < st.ops.size()) {
                             st = std::move(cand);
                             improved = true; any_gain = true;
                         }
-                    } else if (cone >= 6) {
+                    } else if (cone >= 6 && hp == -1) {
                         int hr = r1_ht.find(rem);
                         if (hr >= 0 && r1_list[hr].rank < idx) {
                             const auto& rr = r1_list[hr];
@@ -487,6 +499,184 @@ static bool run_pass3_mitm_dag(DAGState& st, std::chrono::steady_clock::time_poi
                                 improved = true; any_gain = true;
                             }
                         }
+                    }
+                }
+            }
+            if (improved || cone < 4) continue;
+
+            // 3c: Scaled division shortcut T = (ra / c) +- rem with ra in R1[<idx], rem in avail[<idx]
+            for (size_t ci = 0; ci < avail.size() && avail[ci].second < idx && !improved; ++ci) {
+                uint64_t c = avail[ci].first;
+                if (c <= 1 || c > 512ULL) continue;
+                for (size_t ri = 0; ri < avail.size() && avail[ri].second < idx && !improved; ++ri) {
+                    uint64_t rem = avail[ri].first;
+                    for (int sgn = 0; sgn < 2 && !improved; ++sgn) {
+                        uint64_t quot = (sgn == 0) ? (T > rem ? (T - rem) : 0ULL) : (T + rem <= st.vl ? (T + rem) : 0ULL);
+                        if (quot == 0ULL) continue;
+                        __uint128_t target_ra = (__uint128_t)quot * (__uint128_t)c;
+                        if (target_ra > (__uint128_t)st.vl) continue;
+                        int hr = r1_ht.find((uint64_t)target_ra);
+                        if (hr >= 0 && r1_list[hr].rank < idx) {
+                            const auto& ra = r1_list[hr];
+                            uint64_t qv = quot;
+                            DAGState cand = st;
+                            cand.ops[idx] = (sgn == 0)
+                                ? DAGState::Entry{T, qv, rem, 0}
+                                : DAGState::Entry{T, qv, rem, 1};
+                            cand.ops.insert(cand.ops.begin() + idx, DAGState::Entry{qv, ra.rv, c, 3});
+                            cand.ops.insert(cand.ops.begin() + idx, DAGState::Entry{ra.rv, ra.oa, ra.ob, ra.op});
+                            if (cand.prune_and_topo() && cand.ops.size() < st.ops.size()) {
+                                st = std::move(cand);
+                                improved = true; any_gain = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return any_gain;
+}
+
+// Pass 3-Pair: Joint Two-Cone New Shared Hub Discovery (breaks single-node monotonic barrier)
+static bool run_pass3_pair_hubs(DAGState& st, std::chrono::steady_clock::time_point t0, double lim) {
+    if (st.ops.size() < 8 || sw_elapsed_s(t0) >= lim) return false;
+    bool any_gain = false;
+    bool improved = true;
+    int rounds = 0;
+    while (improved && rounds++ < 3 && sw_elapsed_s(t0) < lim) {
+        improved = false;
+        int M = (int)st.ops.size();
+        U64HT tgt_set; tgt_set.init((uint32_t)(st.targets.size() * 2 + 16));
+        for (uint64_t tv : st.targets) tgt_set.put(tv, 1);
+
+        std::vector<int> outdeg(M, 0);
+        for (int i = 0; i < M; ++i) {
+            int ia = st.pos_map.find(st.ops[i].a_val);
+            int ib = st.pos_map.find(st.ops[i].b_val);
+            if (ia >= 0) outdeg[ia]++;
+            if (ib >= 0) outdeg[ib]++;
+        }
+        std::vector<std::pair<int, int>> big_nodes;
+        for (int i = 0; i < M; ++i) {
+            int csz = st.cone_size_at(i, outdeg, tgt_set);
+            if (csz >= 3) big_nodes.push_back({csz, i});
+        }
+        if (big_nodes.size() < 2) break;
+        std::sort(big_nodes.rbegin(), big_nodes.rend());
+        if (big_nodes.size() > 26) big_nodes.resize(26);
+
+        std::vector<std::pair<uint64_t, int>> avail;
+        avail.reserve(st.seeds.size() + M);
+        for (uint64_t s : st.seeds) avail.push_back({s, -1});
+        for (int i = 0; i < M; ++i) avail.push_back({st.ops[i].val, i});
+
+        U64HT r1_ht;
+        std::vector<R1Item> r1_list;
+        build_r1_table(st, avail, r1_ht, r1_list, 500000);
+
+        auto gcd_u64 = [](uint64_t a, uint64_t b) -> uint64_t {
+            while (b != 0ULL) { uint64_t t = a % b; a = b; b = t; }
+            return a;
+        };
+
+        struct ExprStep { uint8_t op; uint64_t a, b, rv; };
+        auto try_reach_from_h = [&](uint64_t T, uint64_t H, int max_rank, std::vector<ExprStep>& out_steps) -> bool {
+            out_steps.clear();
+            if (T == H) return true;
+            // 1-op from H and avail[<max_rank]
+            if (T > H && st.pos_map.find(T - H) != -1 && st.pos_map.find(T - H) < max_rank) {
+                out_steps.push_back({0, H, T - H, T}); return true;
+            }
+            if (H > T && st.pos_map.find(H - T) != -1 && st.pos_map.find(H - T) < max_rank) {
+                out_steps.push_back({1, H, H - T, T}); return true;
+            }
+            if (T + H <= st.vl && st.pos_map.find(T + H) != -1 && st.pos_map.find(T + H) < max_rank) {
+                out_steps.push_back({1, T + H, H, T}); return true;
+            }
+            if (H > 1 && (T % H) == 0ULL) {
+                int pq = st.pos_map.find(T / H);
+                if (pq == -2 || (pq >= 0 && pq < max_rank)) { out_steps.push_back({2, H, T / H, T}); return true; }
+            }
+            if (T > 0 && (H % T) == 0ULL && H > T) {
+                int pq = st.pos_map.find(H / T);
+                if (pq == -2 || (pq >= 0 && pq < max_rank)) { out_steps.push_back({3, H, H / T, T}); return true; }
+            }
+            // 2-op: T = H * q +- r with q, r in avail[<max_rank]
+            if (H > 1 && T > H) {
+                uint64_t q0 = T / H;
+                const uint64_t q_cands[2] = {q0, q0 + (uint64_t)1};
+                for (int qi = 0; qi < 2; ++qi) {
+                    uint64_t q = q_cands[qi];
+                    if (q <= 1ULL || (__uint128_t)q * (__uint128_t)H > (__uint128_t)st.vl) continue;
+                    int pq = st.pos_map.find(q);
+                    if (pq != -2 && !(pq >= 0 && pq < max_rank)) continue;
+                    uint64_t pr = q * H;
+                    uint64_t rem = (T >= pr) ? (T - pr) : (pr - T);
+                    if (rem == 0ULL || pr == H) continue;
+                    int p_pr = st.pos_map.find(pr);
+                    int p_rem = st.pos_map.find(rem);
+                    if (p_rem == -2 || (p_rem >= 0 && p_rem < max_rank)) {
+                        if (p_pr == -2 || (p_pr >= 0 && p_pr < max_rank)) {
+                            out_steps.push_back({(uint8_t)(T >= pr ? 0 : 1), pr, rem, T});
+                            return true;
+                        }
+                        if (p_pr == -1) {
+                            out_steps.push_back({2, H, q, pr});
+                            out_steps.push_back({(uint8_t)(T >= pr ? 0 : 1), pr, rem, T});
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        };
+
+        std::vector<ExprStep> st_a, st_b;
+        for (size_t p1 = 0; p1 < big_nodes.size() && !improved; ++p1) {
+            for (size_t p2 = p1 + 1; p2 < big_nodes.size() && !improved; ++p2) {
+                if (sw_elapsed_s(t0) >= lim) break;
+                int ia = big_nodes[p1].second;
+                int ib = big_nodes[p2].second;
+                int lo_idx = (ia < ib) ? ia : ib;
+                int hi_idx = (ia < ib) ? ib : ia;
+                uint64_t Ta = st.ops[lo_idx].val;
+                uint64_t Tb = st.ops[hi_idx].val;
+                if (Ta == Tb) continue;
+
+                uint64_t cand_h[7];
+                int nh = 0;
+                cand_h[nh++] = gcd_u64(Ta, Tb);
+                cand_h[nh++] = gcd_u64(Ta + 1ULL, Tb);
+                if (Ta > 1ULL) cand_h[nh++] = gcd_u64(Ta - 1ULL, Tb);
+                cand_h[nh++] = gcd_u64(Ta, Tb + 1ULL);
+                if (Tb > 1ULL) cand_h[nh++] = gcd_u64(Ta, Tb - 1ULL);
+                cand_h[nh++] = (Tb > Ta) ? (Tb - Ta) : (Ta - Tb);
+                cand_h[nh++] = (Ta > Tb ? Ta : Tb) >> 16;
+
+                for (int hi_k = 0; hi_k < nh && !improved; ++hi_k) {
+                    uint64_t H = cand_h[hi_k];
+                    if (H <= 1ULL || H > st.vl || st.pos_map.find(H) != -1) continue;
+                    int hr = r1_ht.find(H);
+                    if (hr < 0 || r1_list[hr].rank >= lo_idx) continue;
+                    if (!try_reach_from_h(Ta, H, lo_idx, st_a)) continue;
+                    if (!try_reach_from_h(Tb, H, lo_idx, st_b)) continue;
+
+                    const auto& h_def = r1_list[hr];
+                    DAGState cand = st;
+                    cand.ops[hi_idx] = DAGState::Entry{Tb, st_b.back().a, st_b.back().b, st_b.back().op};
+                    if (st_b.size() == 2) {
+                        cand.ops.insert(cand.ops.begin() + hi_idx, DAGState::Entry{st_b[0].rv, st_b[0].a, st_b[0].b, st_b[0].op});
+                    }
+                    cand.ops[lo_idx] = DAGState::Entry{Ta, st_a.back().a, st_a.back().b, st_a.back().op};
+                    if (st_a.size() == 2) {
+                        cand.ops.insert(cand.ops.begin() + lo_idx, DAGState::Entry{st_a[0].rv, st_a[0].a, st_a[0].b, st_a[0].op});
+                    }
+                    cand.ops.insert(cand.ops.begin() + lo_idx, DAGState::Entry{H, h_def.oa, h_def.ob, h_def.op});
+                    if (cand.prune_and_topo() && cand.ops.size() < st.ops.size()) {
+                        st = std::move(cand);
+                        improved = true;
+                        any_gain = true;
                     }
                 }
             }
@@ -525,6 +715,10 @@ int setwalk_optimize_dag(
 
     if (enable_pass3 && sw_elapsed_s(t0) < lim) {
         if (run_pass3_mitm_dag(st, t0, lim)) {
+            run_r1_r2_passes(st, t0, lim);
+            if (st.ops.size() < best_ops.size()) best_ops = st.ops;
+        }
+        if (run_pass3_pair_hubs(st, t0, lim)) {
             run_r1_r2_passes(st, t0, lim);
             if (st.ops.size() < best_ops.size()) best_ops = st.ops;
         }
@@ -613,13 +807,27 @@ int setwalk_optimize_dag(
                     uint64_t u1 = apply_u64(2, b, c, vl);
                     if (u1 > 1ULL && (a % u1) == 0ULL && (a / u1) == W.val) alts.push_back({u1, 2, b, c, 3, a, u1});
                 }
+                // (a * b) +- a -> a * (b +- 1) when 1 exists
+                if (X.op == 2 && (W.op == 0 || (W.op == 1 && side == 0)) && st.pos_map.find(1ULL) != -1) {
+                    if (c == a) {
+                        uint64_t u1 = (W.op == 0) ? apply_u64(0, b, 1ULL, vl) : (b > 2ULL ? b - 1ULL : 0ULL);
+                        if (u1 > 1ULL && apply_u64(2, a, u1, vl) == W.val) {
+                            alts.push_back({u1, W.op, b, 1ULL, 2, a, u1});
+                        }
+                    } else if (c == b) {
+                        uint64_t u1 = (W.op == 0) ? apply_u64(0, a, 1ULL, vl) : (a > 2ULL ? a - 1ULL : 0ULL);
+                        if (u1 > 1ULL && apply_u64(2, b, u1, vl) == W.val) {
+                            alts.push_back({u1, W.op, a, 1ULL, 2, b, u1});
+                        }
+                    }
+                }
                 for (const auto& al : alts) {
                     int rc = st.pos_map.find(cv);
                     int rx1 = st.pos_map.find(al.l1);
                     int rx2 = st.pos_map.find(al.r1);
                     if (rc >= wi || rx1 >= wi || rx2 >= wi) continue;
                     int hu = st.pos_map.find(al.u);
-                    if (hu < wi && hu != -1) {
+                    if (hu != -1 && hu != wi && hu != xi) {
                         // Immediate -1 op because `u` already exists in DAG!
                         DAGState cand = st;
                         cand.ops[wi] = DAGState::Entry{W.val, al.l2, al.r2, al.op2};
@@ -694,21 +902,21 @@ int setwalk_optimize_dag(
                 }
             }
         }
-        // Negative-trunk bypass audit: try deleting shared 2-consumer cones via independent 1-op rewires
+        // Negative-trunk bypass audit: try deleting shared 2..3-consumer cones via independent 1-op rewires
         if (!alg_gain && sw_elapsed_s(t0) < lim) {
             for (int hi = 0; hi < M && !alg_gain; ++hi) {
-                if (outdeg[hi] != 2 || tgt_set.find(st.ops[hi].val) != -1) continue;
+                if (outdeg[hi] < 2 || outdeg[hi] > 3 || tgt_set.find(st.ops[hi].val) != -1) continue;
                 int csz = st.cone_size_at(hi, outdeg, tgt_set);
-                if (csz < 2) continue;
+                if (csz < outdeg[hi] || (outdeg[hi] == 3 && csz < 4)) continue;
                 uint64_t hv = st.ops[hi].val;
-                int cu[2] = {-1, -1}, cn = 0;
+                int cu[3] = {-1, -1, -1}, cn = 0;
                 for (int ci = hi + 1; ci < M; ++ci) {
                     if (st.ops[ci].a_val == hv || st.ops[ci].b_val == hv) {
-                        if (cn < 2) cu[cn] = ci;
+                        if (cn < 3) cu[cn] = ci;
                         cn++;
                     }
                 }
-                if (cn != 2 || cu[0] < 0 || cu[1] < 0) continue;
+                if (cn != outdeg[hi]) continue;
                 // Mark hi's private cone + hi as excluded from bypass lookups
                 std::vector<uint8_t> excl(M, 0);
                 std::vector<int> q_ex = {hi};
@@ -724,9 +932,9 @@ int setwalk_optimize_dag(
                         excl[pb_i] = 1; q_ex.push_back(pb_i);
                     }
                 }
-                DAGState::Entry alt_e[2];
+                DAGState::Entry alt_e[3];
                 bool ok2 = true;
-                for (int ui = 0; ui < 2; ++ui) {
+                for (int ui = 0; ui < cn; ++ui) {
                     int ci = cu[ui];
                     uint64_t tv = st.ops[ci].val;
                     bool found_u = false;
@@ -749,14 +957,15 @@ int setwalk_optimize_dag(
                             alt_e[ui] = {tv, av, tv / av, 2}; found_u = true;
                         } else if (tv <= vl / av && av > 1 && is_ok_b(tv * av, ci)) {
                             alt_e[ui] = {tv, tv * av, av, 3}; found_u = true;
+                        } else if (av > tv && tv > 0ULL && (av % tv) == 0ULL && is_ok_b(av / tv, ci)) {
+                            alt_e[ui] = {tv, av, av / tv, 3}; found_u = true;
                         }
                     }
                     if (!found_u) { ok2 = false; break; }
                 }
                 if (ok2) {
                     DAGState cand = st;
-                    cand.ops[cu[0]] = alt_e[0];
-                    cand.ops[cu[1]] = alt_e[1];
+                    for (int ui = 0; ui < cn; ++ui) cand.ops[cu[ui]] = alt_e[ui];
                     if (cand.prune_and_topo() && cand.ops.size() < st.ops.size()) {
                         st = std::move(cand); alg_gain = true;
                     }
@@ -778,9 +987,10 @@ int setwalk_optimize_dag(
         return sp;
     };
 
-    const int use_t = (n_threads > 1 && best_ops.size() >= 14) ? std::min(n_threads, 8) : 1;
+    const int use_t = (n_threads > 1 && best_ops.size() >= 14) ? std::min(n_threads, 16) : 1;
     const DAGState base_st = st;
     std::atomic<size_t> g_best_sz{best_ops.size()};
+    std::atomic<int64_t> g_best_span{total_span(base_st)};
     if (best_ops.size() >= 12 && sw_elapsed_s(t0) < lim) {
         #ifdef _OPENMP
         #pragma omp parallel num_threads(use_t)
@@ -826,25 +1036,28 @@ int setwalk_optimize_dag(
                     }
                 }
                 size_t cur_gb = g_best_sz.load(std::memory_order_relaxed);
-                if (cur.ops.size() < cur_gb) {
+                int64_t nsp_cur = total_span(cur);
+                int64_t cur_gsp = g_best_span.load(std::memory_order_relaxed);
+                if (cur.ops.size() < cur_gb || (cur.ops.size() == cur_gb && nsp_cur < cur_gsp)) {
                     #ifdef _OPENMP
                     #pragma omp critical
                     #endif
                     {
-                        if (cur.ops.size() < best_ops.size()) {
+                        if (cur.ops.size() < best_ops.size() ||
+                            (cur.ops.size() == best_ops.size() && nsp_cur < g_best_span.load(std::memory_order_relaxed))) {
                             best_ops = cur.ops;
                             g_best_sz.store(best_ops.size(), std::memory_order_relaxed);
+                            g_best_span.store(nsp_cur, std::memory_order_relaxed);
                         }
                     }
                     sa_cur = std::move(cur);
-                    cur_span = total_span(sa_cur);
+                    cur_span = nsp_cur;
                     continue;
                 }
                 if (cur.ops.size() <= sa_cur.ops.size()) {
-                    int64_t nsp = total_span(cur);
-                    if (cur.ops.size() < sa_cur.ops.size() || nsp < cur_span) {
+                    if (cur.ops.size() < sa_cur.ops.size() || nsp_cur < cur_span) {
                         sa_cur = std::move(cur);
-                        cur_span = nsp;
+                        cur_span = nsp_cur;
                     }
                 } else if (cur.ops.size() <= cur_gb + 1) {
                     double frac = sw_elapsed_s(t0) / lim;
@@ -963,6 +1176,7 @@ def setwalk_optimize_defs(
     enable_pass3: bool = True,
     seed: int = 101,
     n_threads: int = 1,
+    allow_equal_span: bool = False,
 ) -> dict[int, tuple[str, int, int]]:
     """
     Run C++17 SetWalk full-DAG R1/R2/R3/Triwalk optimization on an acyclic DAG `defs`.
@@ -1027,7 +1241,11 @@ def setwalk_optimize_defs(
         check_ready.add(r)
     if not all(t in check_ready for t in puzzle.targets):
         return defs
-    return new_defs if len(new_defs) < len(defs) else defs
+    if len(new_defs) < len(defs):
+        return new_defs
+    if allow_equal_span and len(new_defs) == len(defs) and new_defs != defs:
+        return new_defs
+    return defs
 
 
 def setwalk_optimize_program(
@@ -1050,13 +1268,25 @@ def setwalk_optimize_program(
     if not defs or any(t not in defs and t not in puzzle.seed_set for t in puzzle.targets):
         return program
 
+    has_spills = len(program) > len(defs)
+    sw_bud = max(0.20, float(time_budget) * 0.72) if has_spills or len(defs) >= 80 else float(time_budget)
     new_defs = setwalk_optimize_defs(
-        puzzle, defs, time_budget=time_budget, enable_pass3=enable_pass3, seed=seed, n_threads=n_threads
+        puzzle, defs, time_budget=sw_bud, enable_pass3=enable_pass3,
+        seed=seed, n_threads=n_threads, allow_equal_span=has_spills,
     )
-    if len(new_defs) >= len(defs):
+    if len(new_defs) > len(defs) or (len(new_defs) == len(defs) and (not has_spills or new_defs == defs)):
         return program
 
-    c_prog = remove_dead_ops(puzzle, compile_dag(puzzle, new_defs, n_trials=compile_trials))
+    comp_bud = min(2.4, max(0.45, float(time_budget) - sw_bud if float(time_budget) > sw_bud + 0.35 else float(time_budget) * 0.55))
+    c_prog = remove_dead_ops(puzzle, compile_dag(puzzle, new_defs, n_trials=compile_trials, max_time_s=comp_bud, n_threads=n_threads))
+    if len(c_prog) >= len(program) and len(new_defs) < len(defs):
+        try:
+            from src.sa_engine import slack_anneal_program
+            sa_sw = remove_dead_ops(puzzle, slack_anneal_program(puzzle, c_prog, time_budget=0.25, n_threads=max(1, int(n_threads))))
+            if verify_program(puzzle, sa_sw).valid and len(sa_sw) < len(c_prog):
+                c_prog = sa_sw
+        except Exception:
+            pass
     if verify_program(puzzle, c_prog).valid and len(c_prog) < len(program):
         return c_prog
     return program

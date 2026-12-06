@@ -139,6 +139,15 @@ def apply_op(op: str, a: int, b: int, value_limit: int = 10**19) -> Optional[int
     return r
 
 
+def iround_div(num: int, den: int) -> int:
+    """Return exact nearest-integer quotient for arbitrarily large 64b+ ints without float64 loss."""
+    if den <= 0:
+        raise ValueError(f"iround_div requires positive denominator, got {den}")
+    if num >= 0:
+        return (num * 2 + den) // (2 * den)
+    return -(((-num) * 2 + den) // (2 * den))
+
+
 def build_one_op_map(pool_vals: set[int], value_limit: int) -> dict[int, ValueOp]:
     """
     Enumerate all values reachable in exactly one operation from pool × pool.
@@ -367,8 +376,19 @@ def check_environment(*, strict: bool = False, require_gpu: bool = False) -> dic
         "pysat": "python-sat",
     }
     optional_pkgs = {"z3": "z3-solver", "gmpy2": "gmpy2", "cupy": "cupy-cuda12x"}
+    functional_checks = {
+        "ortools": "ortools.sat.python.cp_model",
+        "egglog": "egglog",
+        "pysat": "pysat.solvers",
+    }
     for mod_name, pip_name in {**required_pkgs, **optional_pkgs}.items():
         found = importlib.util.find_spec(mod_name) is not None
+        if found and mod_name in functional_checks:
+            try:
+                importlib.import_module(functional_checks[mod_name])
+            except Exception as exc_imp:
+                found = False
+                report[f"{mod_name}_import_error"] = repr(exc_imp)
         report["packages"][mod_name] = found
         if not found and mod_name in required_pkgs:
             report["missing_required"].append(pip_name)

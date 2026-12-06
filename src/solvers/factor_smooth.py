@@ -12,6 +12,7 @@ Strategy:
   4. Non-smooth targets fall back to M-i-M core.
 """
 from __future__ import annotations
+import math
 from src.utils import Puzzle, Instruction, apply_op
 from src.solvers.meet_in_middle import LivePool, find_target
 
@@ -22,7 +23,8 @@ def _trial_factor(n: int, limit: int = 2000) -> tuple[dict[int, int], int]:
     If remainder == 1, n is smooth (all factors ≤ limit).
     """
     factors: dict[int, int] = {}
-    for p in range(2, min(limit + 1, int(n**0.5) + 1)):
+    lim = min(limit, math.isqrt(n))
+    for p in range(2, lim + 1):
         while n % p == 0:
             factors[p] = factors.get(p, 0) + 1
             n //= p
@@ -107,18 +109,28 @@ def _build_from_factors(
         if power > value_limit:
             return False
         if not pool.has(power):
-            # Try to build p^exp from p (if p is in pool)
+            # Build p^exp using binary addition-chain squaring to minimize op count
             if pool.has(p):
-                current = p
-                for _ in range(exp - 1):
-                    new_val = current * p
-                    if new_val > value_limit:
-                        return False
-                    r = apply_op("*", current, p, value_limit)
-                    if r is None:
-                        return False
-                    instructions.append(pool.emit("*", current, p, new_val, remaining))
-                    current = new_val
+                def _build_pow_rec(e_k: int) -> int:
+                    val_k = p ** e_k
+                    if pool.has(val_k):
+                        return val_k
+                    if (e_k & 1) == 0:
+                        half_v = _build_pow_rec(e_k >> 1)
+                        if half_v <= 0:
+                            return 0
+                        if apply_op("*", half_v, half_v, value_limit) != val_k:
+                            return 0
+                        instructions.append(pool.emit("*", half_v, half_v, val_k, remaining))
+                        return val_k
+                    prev_v = _build_pow_rec(e_k - 1)
+                    if prev_v <= 0 or apply_op("*", prev_v, p, value_limit) != val_k:
+                        return 0
+                    instructions.append(pool.emit("*", prev_v, p, val_k, remaining))
+                    return val_k
+
+                if _build_pow_rec(exp) != power:
+                    return False
             else:
                 return False  # prime not in pool, can't build
 

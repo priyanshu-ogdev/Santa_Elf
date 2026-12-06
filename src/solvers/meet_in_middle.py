@@ -41,6 +41,9 @@ class LivePool:
             self._val_to_reg[v] = i
             self._reg_to_val[i] = v
         self._next_free: int = len(seeds)
+        self._reg_score: dict[int, int] = {}
+        self._score_rem_ref: set[int] | None = None
+        self._score_rem_len: int = -1
 
     # -- queries --
     @property
@@ -59,7 +62,7 @@ class LivePool:
 
     # -- mutations --
     def add_value(self, val: int, remaining_targets: set[int],
-                  protect_regs: set[int] | None = None) -> int:
+                  protect_regs: set[int] | tuple[int, ...] | None = None) -> int:
         """
         Add `val` to pool, evicting if full. Returns the dst register index.
         If val is already in pool, returns its current register (no-op).
@@ -76,10 +79,11 @@ class LivePool:
 
         self._val_to_reg[val] = dst
         self._reg_to_val[dst] = val
+        self._reg_score.pop(dst, None)
         return dst
 
     def _evict(self, remaining_targets: set[int],
-               protect_regs: set[int] | None = None) -> int:
+               protect_regs: set[int] | tuple[int, ...] | None = None) -> int:
         """
         Choose and evict a non-seed value. Eviction policy:
         Score each non-seed value by how many remaining targets it can help
@@ -88,35 +92,49 @@ class LivePool:
         Returns the freed register index.
         protect_regs: register indices that must NOT be chosen for eviction.
         """
-        protect_regs = protect_regs or set()
+        prot = protect_regs
+        seeds = self._seeds
+        r2v = self._reg_to_val
+        rem = remaining_targets
+        if rem is not self._score_rem_ref or len(rem) != self._score_rem_len:
+            self._reg_score.clear()
+            self._score_rem_ref = rem
+            self._score_rem_len = len(rem)
+        reg_score = self._reg_score
         best_reg = -1
-        best_score = float("inf")
+        best_score = 10**9
 
-        for reg, val in self._reg_to_val.items():
-            if val in self._seeds:
-                continue  # never evict seeds
-            if reg in protect_regs:
-                continue  # protect operand registers
-            # Utility: count remaining targets reachable from this value in 1 op
-            score = 0
-            for t in remaining_targets:
-                if val == t:
-                    score += 10  # it IS a target — very high utility
-                    continue
-                if t % val == 0 or val % t == 0:
-                    score += 2
-                diff = abs(t - val)
-                if diff < val * 0.01:  # very close
-                    score += 1
-
-            if score < best_score or (score == best_score and reg > best_reg):
+        # Scan descending so the first score==0 encountered is guaranteed optimal (tie-break: max reg).
+        for reg in range(self._next_free - 1, -1, -1):
+            val = r2v.get(reg)
+            if val is None or val in seeds or (prot is not None and reg in prot):
+                continue
+            score = reg_score.get(reg)
+            if score is None:
+                s = 0
+                for t in rem:
+                    if val == t:
+                        s += 10
+                        continue
+                    if t % val == 0 or val % t == 0:
+                        s += 2
+                    diff = t - val if t >= val else val - t
+                    if diff * 100 < val:
+                        s += 1
+                score = s
+                reg_score[reg] = score
+            if score == 0:
+                best_reg = reg
+                break
+            if score < best_score:
                 best_score = score
                 best_reg = reg
 
         if best_reg == -1:
             # All non-seed regs are protected — evict ANY non-seed (last resort)
-            for reg, val in self._reg_to_val.items():
-                if val not in self._seeds:
+            for reg in range(self._next_free - 1, -1, -1):
+                val = r2v.get(reg)
+                if val is not None and val not in seeds:
                     best_reg = reg
                     break
         if best_reg == -1:
@@ -125,6 +143,7 @@ class LivePool:
         evicted_val = self._reg_to_val[best_reg]
         del self._val_to_reg[evicted_val]
         del self._reg_to_val[best_reg]
+        reg_score.pop(best_reg, None)
         return best_reg
 
     def emit(self, op: str, a_val: int, b_val: int,
@@ -138,7 +157,7 @@ class LivePool:
         src2 = self._val_to_reg[b_val]
         # Pass protect_regs so eviction never frees src1 or src2
         dst = self.add_value(result_val, remaining_targets,
-                             protect_regs={src1, src2})
+                             protect_regs=(src1, src2))
         return Instruction(op=op, src1=src1, src2=src2, dst=dst)
 
     def emit_path(self, path: list, remaining_targets: set[int]) -> list:

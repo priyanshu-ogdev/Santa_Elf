@@ -149,12 +149,21 @@ def _live_shortcut_pass(puzzle: Puzzle, program: list[Instruction]) -> list[Inst
         # Is `res` ALREADY sitting live in another register right now?
         need_target = (res in puzzle.targets) and (res not in targets_hit)
         if not need_target:
-            other_reg = None
-            for r_idx, r_val in enumerate(regs):
-                if r_idx != inst.dst and r_val == res:
-                    other_reg = r_idx
-                    break
-            if other_reg is not None:
+            alias_regs = [r_idx for r_idx, r_val in enumerate(regs) if r_idx != inst.dst and r_val == res]
+            if alias_regs:
+                # Prefer the alias register that survives longest without overwrite in `cur[i + 1 :]`
+                other_reg = alias_regs[0]
+                if len(alias_regs) > 1:
+                    best_live = -1
+                    for ar in alias_regs:
+                        nxt_w = n
+                        for k_w in range(i + 1, n):
+                            if cur[k_w].dst == ar or cur[k_w].dst == inst.dst:
+                                nxt_w = k_w
+                                break
+                        if nxt_w > best_live:
+                            best_live = nxt_w
+                            other_reg = ar
                 # Rebind future reads of `inst.dst` to `other_reg` until `inst.dst` OR `other_reg` is overwritten
                 cand = list(cur)
                 for j in range(i + 1, n):
@@ -286,6 +295,40 @@ def _peephole_algebra_pass(puzzle: Puzzle, program: list[Instruction]) -> list[I
                                     if len(cc) < len(cur) and verify_program(puzzle, cc).valid:
                                         return _peephole_algebra_pass(puzzle, cc)
 
+                    # Case 5: `(a + a) * c2 -> a * (2 * c2)` when `2 * c2` is already live
+                    if r_track[ins_i.src1] == a and ins_i.op == "+" and a == b and ins_j.op == "*":
+                        dbl_c = 2 * other_v
+                        if 0 < dbl_c <= puzzle.value_limit:
+                            r_d = live_v2r.get(dbl_c)
+                            if r_d is not None and r_d != ins_i.dst and r_track[r_d] == dbl_c:
+                                cand = list(cur)
+                                cand[j] = Instruction("*", ins_i.src1, r_d, ins_j.dst)
+                                cc = remove_dead_ops(puzzle, cand)
+                                if len(cc) < len(cur) and verify_program(puzzle, cc).valid:
+                                    return _peephole_algebra_pass(puzzle, cc)
+
+                # Case 6: `(a * b1) +- (a * b2) -> a * (b1 +- b2)` when either factor product becomes dead
+                if ins_i.op == "*" and ins_j.op in ("+", "-") and (ins_j.src1 == ins_i.dst or ins_j.src2 == ins_i.dst):
+                    other_side = ins_j.src2 if ins_j.src1 == ins_i.dst else ins_j.src1
+                    other_val = r_track[other_side] if 0 <= other_side < len(r_track) else None
+                    if other_val is not None and other_val > 0:
+                        for r_common, c_val, my_other in ((ins_i.src1, a, b), (ins_i.src2, b, a)):
+                            if c_val > 1 and r_track[r_common] == c_val and other_val % c_val == 0:
+                                b2 = other_val // c_val
+                                if ins_j.op == "+":
+                                    new_m = my_other + b2
+                                elif ins_j.src1 == ins_i.dst:
+                                    new_m = my_other - b2
+                                else:
+                                    new_m = b2 - my_other
+                                if 0 < new_m <= puzzle.value_limit:
+                                    r_m = live_v2r.get(new_m)
+                                    if r_m is not None and r_m != ins_i.dst and r_track[r_m] == new_m:
+                                        cand = list(cur)
+                                        cand[j] = Instruction("*", r_common, r_m, ins_j.dst)
+                                        cc = remove_dead_ops(puzzle, cand)
+                                        if len(cc) < len(cur) and verify_program(puzzle, cc).valid:
+                                            return _peephole_algebra_pass(puzzle, cc)
                 r_track[ins_j.dst] = res_j
                 if ins_j.dst != ins_i.dst:
                     live_v2r[res_j] = ins_j.dst

@@ -25,7 +25,7 @@ import time
 from collections import Counter, defaultdict
 from typing import Optional
 
-from src.utils import Puzzle, Instruction, apply_op, diag_info, diag_warn, record_stage_time
+from src.utils import Puzzle, Instruction, apply_op, diag_info, diag_warn, iround_div, record_stage_time
 from src.solvers.fast_engine import DictEngine
 from src.dag_compiler import (
     compile_dag,
@@ -42,7 +42,7 @@ from src.ml_ranker import (
     compute_puzzle_affinity,
 )
 from src.ml_tree_policy import predict_remaining_steps
-from src.solvers.range_tree import macro_range_decision_tree, find_cluster_vtree_recipes
+from src.solvers.range_tree import macro_range_decision_tree, find_cluster_vtree_recipes, find_gauss_bridge_recipes
 from src.egraph_engine import egraph_compress_defs
 
 
@@ -520,168 +520,138 @@ def _radix_horner_ops(x: int, B: int, de: DictEngine) -> list[tuple[str, int, in
 # Smooth-Neighbor + Byte-Pair Encoding (BPE) Prime-Multiset CSE
 # ---------------------------------------------------------------------------
 
-def _precompute_smooth_bpe(
-    targets: list[int], de: DictEngine
+def _trace_bpe_factor_chain(
+    counts: Counter[int],
+    rem: int,
+    k: int,
+    cand: int,
+    tgt: int,
+    de: DictEngine,
+    *,
+    expand_powers: bool,
+) -> Optional[tuple[Counter[int], list[tuple[str, int, int, int]]]]:
+    """Build verified factor-chain operations and initial multiset over prime powers or prime atoms."""
+    vl = de.vl
+    parts: list[int] = []
+    ops: list[tuple[str, int, int, int]] = []
+    seen_vals: set[int] = set(de.seeds_set)
+    seen_ops: set[tuple[str, int, int, int]] = set()
+
+    def _emit(op_s: str, va: int, vb: int, res_v: int) -> None:
+        ed = (op_s, va, vb, res_v)
+        if res_v not in seen_vals and ed not in seen_ops:
+            seen_ops.add(ed)
+            seen_vals.add(res_v)
+            ops.append(ed)
+
+    def _ensure_atom(val: int) -> bool:
+        if val <= 1 or val in seen_vals or de.has(val):
+            seen_vals.add(val)
+            return True
+        tp_p = de.two_pointer(val, K=3, fast=True) if val.bit_length() >= 14 else []
+        for d1p, d2p, pp, gp, sgp in tp_p:
+            if gp == 0:
+                _emit("*", d1p, d2p, pp)
+                return True
+            if gp in de.seeds_set or de.has(gp):
+                if not de.has(pp):
+                    _emit("*", d1p, d2p, pp)
+                _emit("+" if sgp == 1 else "-", pp, gp, val)
+                return True
+        np_ops = _naf_ops(val, vl, de.powers)
+        if not np_ops:
+            return False
+        for op_n, an, bn, rn in np_ops:
+            _emit(op_n, an, bn, rn)
+        return val in seen_vals
+
+    ms: Counter[int] = Counter()
+    for p, e in counts.items():
+        if not _ensure_atom(p):
+            return None
+        if not expand_powers:
+            pe = p ** e
+            if pe > vl:
+                return None
+            if not de.has(pe) and e > 1:
+                res_p: Optional[int] = None
+                base = p
+                kk = e
+                while kk > 0:
+                    if kk & 1:
+                        if res_p is None:
+                            res_p = base
+                        else:
+                            nv = res_p * base
+                            if nv > vl:
+                                return None
+                            if not de.has(nv):
+                                _emit("*", res_p, base, nv)
+                            res_p = nv
+                    kk >>= 1
+                    if kk > 0:
+                        nb = base * base
+                        if nb > vl:
+                            return None
+                        if not de.has(nb):
+                            _emit("*", base, base, nb)
+                        base = nb
+            parts.append(pe)
+        else:
+            ms[p] += e
+    if not parts and not ms:
+        return None
+    if rem > 1:
+        if not _ensure_atom(rem):
+            return None
+        if expand_powers:
+            ms[rem] += 1
+        else:
+            parts.append(rem)
+    if not expand_powers:
+        ms = Counter(parts)
+    if k != 0 and abs(k) not in seen_vals and not de.has(abs(k)):
+        return None
+    return ms, ops
+
+
+def _run_bpe_over_multisets(
+    entries: list[tuple[int, int, int, Counter[int], list[tuple[str, int, int, int]]]],
+    de: DictEngine,
+    *,
+    max_merges: int = 28,
 ) -> dict[int, list[list[tuple[str, int, int, int]]]]:
     """
-    Find smooth-neighbor factorizations (`t + k` with C99-screened shifts |k|<=256
-    plus seeds) and run BPE factor-multiset CSE so targets sharing prime blocks reuse them.
+    Shared Byte-Pair Encoding CSE over factor multisets weighted by DISTINCT target count
+    so intermediate products/squares are only hoisted when shared across >= 2 targets.
     """
     vl = de.vl
-    off_lim = int(de.profile.get("smooth_offset_lim", 64))
-    raw_k = [0]
-    for d in range(1, off_lim + 1):
-        if d in de.seeds_set or de.has(d):
-            raw_k.extend([d, -d])
-    for s in de.seeds:
-        if s > off_lim:
-            raw_k.extend([s, -s])
-
-    target_cands: dict[int, list[tuple[int, int, Counter[int], list[tuple[str, int, int, int]]]]] = defaultdict(list)
-    must_k = [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5] + [
-        kv for s in de.seeds for kv in (s, -s) if s > off_lim
-    ]
-    for t in targets:
-        screened = de.screen_smooth_offsets(t, raw_k, _SMALL_PRIMES, top_m=18)
-        k_short = list(must_k)
-        for kv in screened:
-            if kv not in must_k:
-                k_short.append(kv)
-        cands = []
-        seen_k = set()
-        for k in k_short:
-            if k in seen_k:
-                continue
-            seen_k.add(k)
-            cand = t + k
-            if cand <= 0 or cand > vl:
-                continue
-            if k != 0 and abs(k) not in de.seeds_set and not de.has(abs(k)):
-                continue
-            facs, rem = _factor_hybrid(cand)
-            if rem > 1 and rem not in de.seeds_set and not de.has(rem) and rem > 10**8:
-                continue
-            if rem == 1 or rem in de.seeds_set:
-                rem_c = 0
-            else:
-                dc = de.lookup_cost(rem)
-                rem_c = dc if dc < 99 else (rem.bit_length() // 3 + 3)
-            fac_c = 0
-            for fp in facs:
-                if fp <= 2000 or fp in de.seeds_set:
-                    fac_c += 1
-                else:
-                    dfc = de.lookup_cost(fp)
-                    fac_c += dfc if dfc < 99 else (fp.bit_length() // 3 + 3)
-            sc = fac_c + rem_c + (0 if k == 0 else 1)
-            cands.append((sc, k, cand, facs, rem))
-        if not cands:
-            continue
-        cands.sort(key=lambda x: x[0])
-        for _, k, cand, facs, rem in cands[:2]:
-            counts = Counter(facs)
-            parts: list[int] = []
-            ops: list[tuple[str, int, int, int]] = []
-            ok = True
-            for p, e in counts.items():
-                if not de.has(p) and p not in de.seeds_set:
-                    tp_p = de.two_pointer(p, K=3, fast=True) if p.bit_length() >= 14 else []
-                    got_p = False
-                    for d1p, d2p, pp, gp, sgp in tp_p:
-                        if gp == 0:
-                            ops.append(("*", d1p, d2p, pp))
-                            got_p = True
-                            break
-                        if gp in de.seeds_set or de.has(gp):
-                            if not de.has(pp):
-                                ops.append(("*", d1p, d2p, pp))
-                            ops.append(("+" if sgp == 1 else "-", pp, gp, p))
-                            got_p = True
-                            break
-                    if not got_p:
-                        np = _naf_ops(p, vl, de.powers)
-                        if not np:
-                            ok = False
-                            break
-                        ops.extend(np)
-                pe = p ** e
-                if pe > vl:
-                    ok = False
-                    break
-                if not de.has(pe) and e > 1:
-                    res_p: Optional[int] = None
-                    base = p
-                    kk = e
-                    while kk > 0:
-                        if kk & 1:
-                            if res_p is None:
-                                res_p = base
-                            else:
-                                nv = res_p * base
-                                if nv > vl:
-                                    ok = False
-                                    break
-                                if not de.has(nv):
-                                    ops.append(("*", res_p, base, nv))
-                                res_p = nv
-                        kk >>= 1
-                        if kk > 0:
-                            nb = base * base
-                            if nb > vl:
-                                ok = False
-                                break
-                            if not de.has(nb):
-                                ops.append(("*", base, base, nb))
-                            base = nb
-                    if not ok:
-                        break
-                parts.append(pe)
-            if not ok or not parts:
-                continue
-            if rem > 1:
-                if not de.has(rem) and rem not in de.seeds_set:
-                    tp = de.two_pointer(rem, K=4, fast=True)
-                    added_rem = False
-                    for d1, d2, prod, gap, sgn in tp:
-                        if gap == 0 or de.has(gap):
-                            if not de.has(prod):
-                                ops.append(("*", d1, d2, prod))
-                            if gap > 0:
-                                ops.append(("+" if sgn == 1 else "-", prod, gap, rem))
-                            added_rem = True
-                            break
-                    if not added_rem:
-                        nr = _naf_ops(rem, vl, de.powers)
-                        if not nr:
-                            continue
-                        ops.extend(nr)
-                parts.append(rem)
-            target_cands[t].append((k, cand, Counter(parts), ops))
-
-    # Byte-Pair Encoding CSE over factor multisets (primary candidate per target + emit all)
-    multisets: dict[tuple[int, int], Counter[int]] = {}
-    for t, clist in target_cands.items():
-        for ci, info in enumerate(clist):
-            multisets[(t, ci)] = info[2].copy()
+    multisets: list[Counter[int]] = [e[3].copy() for e in entries]
     bpe_ops: dict[int, tuple[str, int, int, int]] = {}
-    for _ in range(25):
-        pair_freq: Counter[tuple[int, int]] = Counter()
-        for ms in multisets.values():
+    for _ in range(max_merges):
+        pair_targets: dict[tuple[int, int], set[int]] = defaultdict(set)
+        pair_uses: Counter[tuple[int, int]] = Counter()
+        for (tgt, _, _, _, _), ms in zip(entries, multisets):
             elems = sorted(ms.keys())
             for i, a in enumerate(elems):
                 if ms[a] >= 2 and a * a <= vl:
-                    pair_freq[(a, a)] += 1
+                    pair_targets[(a, a)].add(tgt)
+                    pair_uses[(a, a)] += ms[a] // 2
                 for b in elems[i + 1 :]:
                     if a * b <= vl:
-                        pair_freq[(a, b)] += 1
-        if not pair_freq:
+                        pair_targets[(a, b)].add(tgt)
+                        pair_uses[(a, b)] += min(ms[a], ms[b])
+        if not pair_targets:
             break
-        (pa, pb), freq = pair_freq.most_common(1)[0]
-        if freq < 2:
+        best_pair = max(pair_targets.keys(), key=lambda pr: (len(pair_targets[pr]), pair_uses[pr], -pr[0], -pr[1]))
+        if len(pair_targets[best_pair]) < 2:
             break
+        pa, pb = best_pair
         merged = pa * pb
+        if merged in bpe_ops:
+            break
         bpe_ops[merged] = ("*", pa, pb, merged)
-        for ms in multisets.values():
+        for ms in multisets:
             if pa == pb:
                 c = ms[pa] // 2
                 if c > 0:
@@ -700,62 +670,158 @@ def _precompute_smooth_bpe(
                 ms[merged] += c
 
     out: dict[int, list[list[tuple[str, int, int, int]]]] = defaultdict(list)
+    for (t, k, cand, _, base_ops), ms in zip(entries, multisets):
+        ops = list(base_ops)
+        flat: list[int] = []
+        seen_b: set[int] = set()
+        for val, cnt in sorted(ms.items()):
+            flat.extend([val] * cnt)
+            stk = [val]
+            while stk:
+                u = stk.pop()
+                if u in seen_b or u not in bpe_ops:
+                    continue
+                seen_b.add(u)
+                op_e = bpe_ops[u]
+                ops.append(op_e)
+                stk.append(op_e[1])
+                stk.append(op_e[2])
+        if not flat:
+            continue
+        flat.sort()
+        acc = flat[0]
+        ok = True
+        for f in flat[1:]:
+            nv = acc * f
+            if nv > vl:
+                ok = False
+                break
+            ops.append(("*", acc, f, nv))
+            acc = nv
+        if ok and acc == cand:
+            if k != 0:
+                ops.append(("-" if k > 0 else "+", cand, abs(k), t))
+            elif not ops and de.has(t):
+                ddef = de.get_dict_def(t)
+                if ddef is not None:
+                    ops.append((ddef[0], ddef[1], ddef[2], t))
+            if ops:
+                out[t].append(ops)
+    return out
+
+
+def _precompute_smooth_bpe(
+    targets: list[int], de: DictEngine, *, deadline: Optional[float] = None,
+) -> dict[int, list[list[tuple[str, int, int, int]]]]:
+    """
+    Find smooth-neighbor factorizations (`t + k` with C99-screened shifts |k|<=off_lim
+    plus seeds) and run both power-level BPE and Prime-Level Vectorial Addition Chain BPE
+    so multiplicative & shared targets reuse common intermediate powers and prime blocks.
+    """
+    vl = de.vl
+    off_lim = int(de.profile.get("smooth_offset_lim", 64))
+    raw_k = [0]
+    for d in range(1, off_lim + 1):
+        if d in de.seeds_set or de.has(d):
+            raw_k.extend([d, -d])
+    for s in de.seeds:
+        if s > off_lim:
+            raw_k.extend([s, -s])
+
+    target_cands: dict[int, list[tuple[int, int, Counter[int], int]]] = defaultdict(list)
+    must_k = [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5] + [
+        kv for s in de.seeds for kv in (s, -s) if s > off_lim
+    ]
+    rem_lim = min(vl, 1 << 34)
+    for t in targets[:48]:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        screened = de.screen_smooth_offsets(t, raw_k, _SMALL_PRIMES, top_m=18)
+        k_short = list(must_k)
+        for kv in screened:
+            if kv not in must_k:
+                k_short.append(kv)
+        cands = []
+        seen_k = set()
+        for k in k_short:
+            if k in seen_k:
+                continue
+            seen_k.add(k)
+            cand = t + k
+            if cand <= 0 or cand > vl:
+                continue
+            if k != 0 and abs(k) not in de.seeds_set and not de.has(abs(k)):
+                continue
+            facs, rem = _factor_hybrid(cand)
+            if rem > 1 and rem not in de.seeds_set and not de.has(rem) and rem > rem_lim:
+                continue
+            if rem == 1 or rem in de.seeds_set:
+                rem_c = 0
+            else:
+                dc = de.lookup_cost(rem)
+                rem_c = dc if dc < 99 else (rem.bit_length() // 3 + 3)
+            fac_c = 0
+            for fp in facs:
+                if fp <= 2000 or fp in de.seeds_set:
+                    fac_c += 1
+                else:
+                    dfc = de.lookup_cost(fp)
+                    fac_c += dfc if dfc < 99 else (fp.bit_length() // 3 + 3)
+            sc = fac_c + rem_c + (0 if k == 0 else 1)
+            cands.append((sc, k, cand, Counter(facs), rem))
+        if not cands:
+            continue
+        cands.sort(key=lambda x: x[0])
+        for _, k, cand, fcounts, rem in cands[:2]:
+            target_cands[t].append((k, cand, fcounts, rem))
+
+    entries_pow: list[tuple[int, int, int, Counter[int], list[tuple[str, int, int, int]]]] = []
+    entries_vec: list[tuple[int, int, int, Counter[int], list[tuple[str, int, int, int]]]] = []
     for t, clist in target_cands.items():
-        for ci, (k, cand, _, base_ops) in enumerate(clist):
-            ms = multisets[(t, ci)]
-            ops = list(base_ops)
-            flat: list[int] = []
-            seen_b: set[int] = set()
-            for val, cnt in sorted(ms.items()):
-                flat.extend([val] * cnt)
-                stk = [val]
-                while stk:
-                    u = stk.pop()
-                    if u in seen_b or u not in bpe_ops:
-                        continue
-                    seen_b.add(u)
-                    op_e = bpe_ops[u]
-                    ops.append(op_e)
-                    stk.append(op_e[1])
-                    stk.append(op_e[2])
-            flat.sort()
-            acc = flat[0]
-            ok = True
-            for f in flat[1:]:
-                nv = acc * f
-                if nv > vl:
-                    ok = False
-                    break
-                ops.append(("*", acc, f, nv))
-                acc = nv
-            if ok and acc == cand:
-                if k != 0:
-                    ops.append(("-" if k > 0 else "+", cand, abs(k), t))
-                elif not ops and de.has(t):
-                    ddef = de.get_dict_def(t)
-                    if ddef is not None:
-                        ops.append((ddef[0], ddef[1], ddef[2], t))
-                if ops:
-                    out[t].append(ops)
+        for ci, (k, cand, fcounts, rem) in enumerate(clist):
+            tr_p = _trace_bpe_factor_chain(fcounts, rem, k, cand, t, de, expand_powers=False)
+            if tr_p is not None:
+                entries_pow.append((t, k, cand, tr_p[0], tr_p[1]))
+            if ci == 0 and (sum(fcounts.values()) >= 3 or any(ev >= 2 for ev in fcounts.values())):
+                tr_v = _trace_bpe_factor_chain(fcounts, rem, k, cand, t, de, expand_powers=True)
+                if tr_v is not None:
+                    entries_vec.append((t, k, cand, tr_v[0], tr_v[1]))
+
+    out = _run_bpe_over_multisets(entries_pow, de, max_merges=25)
+    if len(entries_vec) >= 2:
+        out_vec = _run_bpe_over_multisets(entries_vec, de, max_merges=32)
+        for t, ops_list in out_vec.items():
+            seen_ops = {tuple(op_seq) for op_seq in out[t]}
+            for op_seq in ops_list:
+                if tuple(op_seq) not in seen_ops:
+                    out[t].append(op_seq)
     return out
 
 
 # ---------------------------------------------------------------------------
-# Latent Common Root Discovery
+# Latent Common Root Discovery & Global Joint Trunk / Anchor Matrix Solver
 # ---------------------------------------------------------------------------
 
 def _discover_latent_roots(targets: list[int], vl: int) -> list[int]:
     """
     Discover high-leverage shared roots H across ALL target pairs:
       1. Common nontrivial GCDs `gcd(A +- k1, B +- k2) > 100` (weighted by bit-savings).
-      2. Gauss/CF rational multiples A ≈ d*H, B ≈ n*H (1 <= d, n <= 24).
+      2. Constant-shift-invariant difference GCDs `gcd(T_j - T_i, T_l - T_k) > 100`
+         so affine trunks `T_i = a_i*H + C` recover H regardless of C.
+      3. Deep CF rational convergents `B/A ≈ p/q` (q <= 4096) with multi-target consensus.
+      4. Near-square integer trunk roots `isqrt(A)`.
     """
     roots: Counter[int] = Counter()
     ts = sorted(targets)
     n_t = len(ts)
+    cf_cands: set[int] = set()
+
     for i, A in enumerate(ts):
         if A <= 200:
             continue
+        r_sq = math.isqrt(A)
+        if r_sq > 100 and abs(A - r_sq * r_sq) <= max(65536, A >> 16):
+            roots[r_sq] += max(2, r_sq.bit_length() // 3)
         for B in ts[i + 1 : n_t]:
             g0 = math.gcd(A, B)
             if 100 < g0 < A:
@@ -767,30 +833,819 @@ def _discover_latent_roots(targets: list[int], vl: int) -> list[int]:
                     ga = math.gcd(A + off_a, B + off_b)
                     if 100 < ga < A:
                         roots[ga] += max(2, ga.bit_length() // 2)
-            for k_eq in (-8, -7, -6, -5, -4, -3, 3, 4, 5, 6, 7, 8):
+            for k_eq in (-16, -12, -8, -7, -6, -5, -4, -3, 3, 4, 5, 6, 7, 8, 12, 16):
                 ga = math.gcd(A + k_eq, B + k_eq)
                 if 100 < ga < A:
                     roots[ga] += max(2, ga.bit_length() // 2)
-            if B > A:
-                # Quick continued-fraction convergent check for n*A ≈ d*B
+            if B > A and (len(cf_cands) < 160):
                 x, y = B, A
                 p0, p1 = 0, 1
                 q0, q1 = 1, 0
                 while y > 0:
                     qt = x // y
                     p2, q2 = qt * p1 + p0, qt * q1 + q0
-                    if q2 > 24:
+                    if q2 > 4096:
                         break
                     p0, p1 = p1, p2
                     q0, q1 = q1, q2
                     x, y = y, x - qt * y
-                for n_c, d_c in ((p1, q1), (p0, q0)):
-                    if d_c >= 2 and n_c > d_c:
-                        H = (A + (d_c >> 1)) // d_c
-                        if H > 100 and d_c * H <= vl and n_c * H <= vl:
-                            if abs(A - d_c * H) + abs(B - n_c * H) < max(5000, A // 1000):
-                                roots[H] += max(2, H.bit_length() // 4)
-    return [h for h, _ in roots.most_common(6)]
+                    if q1 >= 2 and p1 > q1 and p1 <= 250 and q1 <= 64:
+                        # Accept complexity-gated perturbed rational pairs (rel_err <= 0.5%)
+                        rel_ok = abs(q1 * B - p1 * A) * 200 <= q1 * B
+                        strict_ok = (p1 <= 32 and q1 <= 16) or (q1 <= 6 and p1 <= 250) or (min(p1, q1) <= 3)
+                        if rel_ok and strict_ok:
+                            H = (A + (q1 >> 1)) // q1
+                            if 200 < H <= vl // 2 and q1 * H <= vl and p1 * H <= vl:
+                                cf_cands.add(H)
+            # Also scan small denominators q1 in 2..12 explicitly when CF stops early on medium drift
+            if B > A and len(cf_cands) < 420:
+                for q1_d in range(2, 13):
+                    p1_d = (q1_d * B + (A >> 1)) // A
+                    if p1_d > 250 or p1_d <= q1_d or math.gcd(p1_d, q1_d) != 1:
+                        continue
+                    if abs(q1_d * B - p1_d * A) * 250 <= q1_d * B:
+                        H = (A + (q1_d >> 1)) // q1_d
+                        if 200 < H <= vl // 2 and q1_d * H <= vl and p1_d * H <= vl:
+                            cf_cands.add(H)
+
+    # Bilinear / near-square trunk roots for large outlier targets (e.g., 53..60b jump tiers)
+    if n_t >= 4 and ts[-1] > (ts[0] << 12):
+        small_ts = [t for t in ts if t > 100 and t <= (1 << 38)][:20]
+        for t_big in [t for t in ts if t.bit_length() >= 40]:
+            for k_s in (1, 2, 3, 4, 6, 8, 9, 10, 12, 16, 20, 22, 23, 27, 31, 32, 40, 50, 64):
+                if t_big // k_s < 10_000:
+                    break
+                r_k = math.isqrt(t_big // k_s)
+                if r_k > 1000 and abs(t_big - k_s * r_k * r_k) * 200 <= t_big:
+                    roots[r_k] += max(3, r_k.bit_length() // 4)
+            for t_sm in small_ts:
+                q_b = (t_big + (t_sm >> 1)) // t_sm
+                if 1000 < q_b <= vl // 2 and abs(t_big - q_b * t_sm) * 100 <= t_big:
+                    if min(q_b, t_sm) > 100 and (t_big - q_b * t_sm == 0 or abs(t_big - q_b * t_sm).bit_length() <= max(20, t_big.bit_length() - 16)):
+                        roots[q_b] += max(3, q_b.bit_length() // 5)
+
+    # Zero-offset affine invariance: T_i = a_i * H + C => gcd(T_j - T_i, T_l - T_k) = H
+    if n_t >= 3:
+        diffs: list[int] = []
+        seen_df: set[int] = set()
+        for i in range(n_t):
+            for j in range(i + 1, min(n_t, i + 6)):
+                df = ts[j] - ts[i]
+                if df > 200 and df not in seen_df:
+                    seen_df.add(df)
+                    diffs.append(df)
+                    if len(diffs) >= 48:
+                        break
+            if len(diffs) >= 48:
+                break
+        for ia in range(len(diffs)):
+            da = diffs[ia]
+            for ib in range(ia + 1, min(len(diffs), ia + 16)):
+                db = diffs[ib]
+                for oa in (-2, -1, 0, 1, 2):
+                    gd = math.gcd(da + oa, db + oa)
+                    if 200 < gd <= ts[-1]:
+                        roots[gd] += max(3, gd.bit_length() // 2)
+                        if oa == 0:
+                            for sf in (2, 3, 4, 6):
+                                if gd % sf == 0 and (gd // sf) > 200:
+                                    roots[gd // sf] += max(3, gd.bit_length() // 2)
+
+    # Multi-target consensus validation for CF rational roots
+    for H in cf_cands:
+        tol = max(65536, H >> 8)
+        hits_h = 0
+        for Tv in ts:
+            if Tv >= H:
+                rem_h = Tv % H
+                if min(rem_h, H - rem_h) <= tol:
+                    hits_h += 1
+        if hits_h >= 2:
+            roots[H] += hits_h * max(2, H.bit_length() // 4)
+
+    return [h for h, _ in roots.most_common(24)]
+
+
+def _int_lll_reduce(basis: list[list[int]], delta: float = 0.99, max_iters: int = 180) -> list[list[int]]:
+    """Compact exact integer LLL lattice reduction (float64 Gram-Schmidt, dim <= 10)."""
+    n = len(basis)
+    if n <= 1:
+        return [list(r) for r in basis]
+    d = len(basis[0])
+    B = [list(v) for v in basis]
+
+    def _gs() -> tuple[list[list[float]], list[float]]:
+        ortho = [[0.0] * d for _ in range(n)]
+        mu = [[0.0] * n for _ in range(n)]
+        norm2 = [0.0] * n
+        for i in range(n):
+            v = [float(x) for x in B[i]]
+            for j in range(i):
+                nj = norm2[j]
+                if nj > 1e-18:
+                    u = sum(float(B[i][col]) * ortho[j][col] for col in range(d)) / nj
+                    mu[i][j] = u
+                    oj = ortho[j]
+                    for col in range(d):
+                        v[col] -= u * oj[col]
+            ortho[i] = v
+            norm2[i] = sum(x * x for x in v)
+        return mu, norm2
+
+    mu, norm2 = _gs()
+    k = 1
+    iters = 0
+    while k < n and iters < max_iters:
+        iters += 1
+        for j in range(k - 1, -1, -1):
+            if abs(mu[k][j]) > 0.5:
+                q = round(mu[k][j])
+                if q != 0:
+                    for col in range(d):
+                        B[k][col] -= q * B[j][col]
+                    mu, norm2 = _gs()
+        if norm2[k] >= (delta - mu[k][k - 1] * mu[k][k - 1]) * norm2[k - 1]:
+            k += 1
+        else:
+            B[k], B[k - 1] = B[k - 1], B[k]
+            mu, norm2 = _gs()
+            k = k - 1 if k > 1 else 1
+    return B
+
+
+def _mine_lll_target_relations(
+    ts: list[int],
+    de: DictEngine,
+    base_costs: dict[int, int],
+    synth_val_fn,
+    *,
+    max_time_s: float = 0.08,
+) -> tuple[
+    dict[int, list[dict[int, tuple[str, int, int]]]],
+    dict[int, list[list[tuple[str, int, int, int]]]],
+    dict[int, set[int]],
+]:
+    """
+    Use LLL lattice reduction over overlapping 5-8 target clusters to discover sparse
+    multi-target integer linear relations `t_star = sum(c_j * t_j) + r` where `|c_j| <= 5`
+    and `|r|` is small / cheaply synthesizable. Emits verified acyclic DAG recipes and
+    target-ordering dependencies.
+    """
+    lll_recs: dict[int, list[dict[int, tuple[str, int, int]]]] = defaultdict(list)
+    lll_ops: dict[int, list[list[tuple[str, int, int, int]]]] = defaultdict(list)
+    lll_deps: dict[int, set[int]] = defaultdict(set)
+    n_t = len(ts)
+    if n_t < 4 or de.vl < (1 << 18):
+        return lll_recs, lll_ops, lll_deps
+
+    vl = de.vl
+    seeds_set = de.seeds_set
+    t0 = time.monotonic()
+
+    def _build_scaled_term(val: int, coeff: int) -> Optional[tuple[int, dict[int, tuple[str, int, int]], list[tuple[str, int, int, int]]]]:
+        if coeff == 1:
+            return val, {}, []
+        if coeff == 2:
+            rv = val + val
+            if rv > vl:
+                return None
+            return rv, {rv: ("+", val, val)}, [("+", val, val, rv)]
+        if coeff == 3:
+            v2 = val + val
+            v3 = v2 + val
+            if v3 > vl:
+                return None
+            return v3, {v2: ("+", val, val), v3: ("+", v2, val)}, [("+", val, val, v2), ("+", v2, val, v3)]
+        if coeff == 4:
+            v2 = val + val
+            v4 = v2 + v2
+            if v4 > vl:
+                return None
+            return v4, {v2: ("+", val, val), v4: ("+", v2, v2)}, [("+", val, val, v2), ("+", v2, v2, v4)]
+        c_d = synth_val_fn(coeff, max_ops=4)
+        rv = val * coeff
+        if c_d is not None and rv <= vl:
+            d_map = dict(c_d)
+            d_map[rv] = ("*", val, coeff)
+            # Extract topo steps cleanly for just coeff + prod
+            steps_c: list[tuple[str, int, int, int]] = []
+            seen_c = set(seeds_set) | {val}
+            rem_c = dict(c_d)
+            while rem_c:
+                prog = False
+                for kv, (opv, av, bv) in list(rem_c.items()):
+                    if av in seen_c and bv in seen_c:
+                        if apply_op(opv, av, bv, vl) != kv:
+                            return None
+                        steps_c.append((opv, av, bv, kv))
+                        seen_c.add(kv)
+                        del rem_c[kv]
+                        prog = True
+                if not prog:
+                    return None
+            steps_c.append(("*", val, coeff, rv))
+            return rv, d_map, steps_c
+        return None
+
+    m = min(7, n_t)
+    win_cands: list[list[int]] = []
+    seen_w: set[tuple[int, ...]] = set()
+    for step_w in (1, 2, 3):
+        for i0 in range(0, n_t - m + 1, step_w):
+            wt = ts[i0 : i0 + m]
+            kw = tuple(wt)
+            if kw not in seen_w:
+                seen_w.add(kw)
+                win_cands.append(wt)
+    # Also include 2 strided global spans for multi-scale cancellations
+    if n_t >= 12:
+        for sh_s in (0, 1):
+            wt = ts[sh_s :: max(2, n_t // m)][:m]
+            if len(wt) >= 4 and tuple(wt) not in seen_w:
+                seen_w.add(tuple(wt))
+                win_cands.append(wt)
+
+    seen_sig: set[tuple[int, tuple[tuple[int, str, int, int], ...]]] = set()
+    for wt in win_cands[:18]:
+        if (time.monotonic() - t0) >= max_time_s:
+            break
+        mw = len(wt)
+        S = max(1, wt[-1] >> 24)
+        basis = [[(S if i == j else 0) for j in range(mw)] + [wt[i]] for i in range(mw)]
+        red = _int_lll_reduce(basis)
+        for row in red:
+            cs = [row[j] // S for j in range(mw)]
+            nz = [(j, cs[j]) for j in range(mw) if cs[j] != 0]
+            if len(nz) < 2 or len(nz) > 5:
+                continue
+            if any(abs(c) > 5 for _, c in nz):
+                continue
+            # Require at least one unit entry (`+-1`) to express t_star without extra exact division
+            unit_js = [j for j, c in nz if abs(c) == 1]
+            if not unit_js:
+                continue
+            r_exact = sum(cs[j] * wt[j] for j in range(mw))
+            # Pick heaviest unit target as `t_star` so larger targets benefit from smaller siblings
+            k_star = max(unit_js)
+            t_star = wt[k_star]
+            if t_star in seeds_set:
+                continue
+            ck = cs[k_star]  # +1 or -1
+            # Identity: t_star = sum_{j != k*} (-ck * cs[j]) * wt[j] + (ck * r_exact)
+            pos_terms: list[int] = []
+            neg_terms: list[int] = []
+            comb_defs: dict[int, tuple[str, int, int]] = {}
+            comb_steps: list[tuple[str, int, int, int]] = []
+            dep_targets: set[int] = set()
+            ok_terms = True
+            for j, cj in nz:
+                if j == k_star:
+                    continue
+                eff_c = -ck * cj
+                wj = wt[j]
+                dep_targets.add(wj)
+                built = _build_scaled_term(wj, abs(eff_c))
+                if built is None:
+                    ok_terms = False
+                    break
+                sv, sd_m, st_l = built
+                for dk, dv in sd_m.items():
+                    if dk in comb_defs and comb_defs[dk] != dv:
+                        ok_terms = False
+                        break
+                    comb_defs[dk] = dv
+                if not ok_terms:
+                    break
+                comb_steps.extend(st_l)
+                if eff_c > 0:
+                    pos_terms.append(sv)
+                else:
+                    neg_terms.append(sv)
+            if not ok_terms:
+                continue
+
+            r_signed = ck * r_exact
+            r_abs = abs(r_signed)
+            if r_abs > 0:
+                if r_abs > min(vl, 1 << 30):
+                    continue
+                r_defs = synth_val_fn(r_abs, max_ops=10)
+                if r_defs is None:
+                    continue
+                # Topological emit for r_defs
+                r_steps: list[tuple[str, int, int, int]] = []
+                seen_r = set(seeds_set)
+                rem_r = dict(r_defs)
+                while rem_r:
+                    prog_r = False
+                    for kv, (opv, av, bv) in list(rem_r.items()):
+                        if av in seen_r and bv in seen_r:
+                            if apply_op(opv, av, bv, vl) != kv:
+                                ok_terms = False
+                                break
+                            r_steps.append((opv, av, bv, kv))
+                            seen_r.add(kv)
+                            del rem_r[kv]
+                            prog_r = True
+                    if not prog_r or not ok_terms:
+                        ok_terms = False
+                        break
+                if not ok_terms:
+                    continue
+                for dk, dv in r_defs.items():
+                    comb_defs.setdefault(dk, dv)
+                comb_steps.extend(r_steps)
+                if r_signed > 0:
+                    pos_terms.append(r_abs)
+                else:
+                    neg_terms.append(r_abs)
+
+            if not pos_terms:
+                continue
+            # Interleave positive and negative terms strictly within (0, vl]
+            pos_rem = sorted(pos_terms, reverse=True)
+            neg_rem = sorted(neg_terms, reverse=True)
+            acc = pos_rem.pop(0)
+            ok_chain = True
+            while pos_rem or neg_rem:
+                picked = False
+                for pi, pv in enumerate(pos_rem):
+                    if acc + pv <= vl:
+                        nxt = acc + pv
+                        if nxt in comb_defs and comb_defs[nxt] != ("+", acc, pv):
+                            continue
+                        comb_defs[nxt] = ("+", acc, pv)
+                        comb_steps.append(("+", acc, pv, nxt))
+                        acc = nxt
+                        pos_rem.pop(pi)
+                        picked = True
+                        break
+                if not picked:
+                    for ni, nv in enumerate(neg_rem):
+                        if acc > nv:
+                            nxt = acc - nv
+                            if nxt in comb_defs and comb_defs[nxt] != ("-", acc, nv):
+                                continue
+                            comb_defs[nxt] = ("-", acc, nv)
+                            comb_steps.append(("-", acc, nv, nxt))
+                            acc = nxt
+                            neg_rem.pop(ni)
+                            picked = True
+                            break
+                if not picked:
+                    ok_chain = False
+                    break
+            if not ok_chain or acc != t_star or t_star not in comb_defs:
+                continue
+            if len(comb_defs) <= 18 and len(comb_defs) < base_costs.get(t_star, 16):
+                sig_k = (t_star, tuple(sorted((kv, v[0], v[1], v[2]) for kv, v in comb_defs.items())))
+                if sig_k not in seen_sig:
+                    seen_sig.add(sig_k)
+                    lll_recs[t_star].append(comb_defs)
+                    lll_ops[t_star].append(comb_steps)
+                    lll_deps[t_star].update(dep_targets)
+
+    return lll_recs, lll_ops, lll_deps
+
+
+def _discover_joint_trunks_and_anchors(
+    targets: list[int],
+    de: DictEngine,
+    latent_roots: list[int],
+    *,
+    out_lll_deps: Optional[dict[int, set[int]]] = None,
+    deadline: Optional[float] = None,
+) -> tuple[
+    list[int],
+    dict[int, list[dict[int, tuple[str, int, int]]]],
+    dict[int, list[list[tuple[str, int, int, int]]]],
+]:
+    """
+    Unified Global Trunk & Shared 18-34b Anchor Matrix Discovery:
+      - Evaluates affine congruences `T_i = q_i * H + C` (shared non-zero remainder `C`),
+        latent GCD/CF roots `latent_roots`, multi-target `two_pointer` co-factors, and
+        low-cost 18-34b hubs in `D_local U U`.
+      - Runs Submodular Facility-Location Set Cover across all targets to select shared
+        trunks/anchors maximizing total compression minus hub construction cost, then emits
+        exact verified DAG recipes for greedy synthesis, ML beams, and HiGHS/CP-SAT MILP.
+    """
+    if len(targets) < 3 or de.vl < (1 << 18):
+        return [], {}, {}
+
+    vl = de.vl
+    seeds_set = de.seeds_set
+    seed_sorted = sorted(seeds_set)
+    ts = sorted(set(targets) - seeds_set)
+    if len(ts) < 3:
+        return [], {}, {}
+
+    has_u = de.univ_ctx is not None
+
+    def _est_cost(v: int) -> int:
+        if v <= 0 or v in seeds_set:
+            return 0
+        if de.has(v):
+            return min(24, de.lookup_cost(v))
+        best_c = max(2, v.bit_length() // 3 + 3)
+        tp_hit = de._tp_cache.get((v, has_u, True)) or de._tp_cache.get((v, False, True))
+        if tp_hit:
+            d1_c, d2_c, prod_c, g_c, _ = tp_hit[0]
+            if g_c == 0:
+                c_tp = (1 if not de.has(prod_c) else 0) + (de.lookup_cost(d1_c) if d1_c not in seeds_set else 0) + (de.lookup_cost(d2_c) if d2_c not in seeds_set else 0)
+                if c_tp < best_c:
+                    best_c = c_tp
+            elif g_c in seeds_set or de.has(g_c):
+                c_tp = (
+                    (1 if not de.has(prod_c) else 0)
+                    + (de.lookup_cost(d1_c) if d1_c not in seeds_set else 0)
+                    + (de.lookup_cost(d2_c) if d2_c not in seeds_set else 0)
+                    + (de.lookup_cost(g_c) if g_c not in seeds_set else 0)
+                    + 1
+                )
+                if c_tp < best_c:
+                    best_c = c_tp
+        return best_c
+
+    val_defs_cache: dict[int, Optional[dict[int, tuple[str, int, int]]]] = {}
+
+    def _synth_val_defs(v: int, max_ops: int = 16) -> Optional[dict[int, tuple[str, int, int]]]:
+        if v <= 0 or v > vl:
+            return None
+        if v in seeds_set:
+            return {}
+        if v in val_defs_cache:
+            return val_defs_cache[v]
+        res_d: Optional[dict[int, tuple[str, int, int]]] = None
+        sd = _get_static_subdag(v, de)
+        if sd is not None and len(sd[1]) <= max_ops:
+            res_d = dict(sd[1])
+        elif v.bit_length() >= 14:
+            for d1, d2, prod, gap, sgn in de.two_pointer(v, K=4, fast=True):
+                ops_tp: list[tuple[str, int, int, int]] = [("*", d1, d2, prod)] if not de.has(prod) and prod not in seeds_set else []
+                if gap > 0:
+                    if not (gap in seeds_set or de.has(gap)):
+                        continue
+                    ops_tp.append(("+" if sgn == 1 else "-", prod, gap, v))
+                elif not ops_tp:
+                    ddef = de.get_dict_def(v)
+                    if ddef is not None:
+                        ops_tp = [(ddef[0], ddef[1], ddef[2], v)]
+                if ops_tp:
+                    cand_d = _sub_dag_new_nodes(ops_tp, {}, de, max_nodes=max_ops)
+                    if cand_d is not None and v in cand_d:
+                        res_d = cand_d
+                        break
+        if res_d is None and v <= (1 << 28):
+            res_bm = _synthesize_best_marginal(v, {}, seed_sorted, de, depth=1, enable_heavy=False)
+            if res_bm is not None and len(res_bm) <= max_ops and v in res_bm:
+                res_d = res_bm
+        if res_d is None and v.bit_length() <= 34:
+            nops = _naf_ops(v, vl, de.powers)
+            if nops and len(nops) <= max_ops:
+                cand_d = _sub_dag_new_nodes(nops, {}, de, max_nodes=max_ops)
+                if cand_d is not None and v in cand_d:
+                    res_d = cand_d
+        val_defs_cache[v] = res_d
+        return res_d
+
+    # 1. Gather candidate shared hubs & 18-34b anchors
+    cand_scores: Counter[int] = Counter()
+    for h in latent_roots:
+        if 16 <= h <= vl // 2 and h not in seeds_set:
+            cand_scores[h] += 10
+
+    # Harvest repeated 14-36b two-pointer factors cached across targets and their split halves
+    tp_freq: Counter[int] = Counter()
+    tp_probe_vals: list[int] = list(ts)
+    for t_pv in ts:
+        bl_pv = t_pv.bit_length()
+        for sh_pv in (24, 28, 30, 32):
+            if bl_pv > sh_pv + 8 and (1 << sh_pv) in de.powers:
+                bp_pv = 1 << sh_pv
+                q_pv, r_pv = divmod(t_pv, bp_pv)
+                if r_pv > bp_pv // 2 and (q_pv + 1) * bp_pv <= vl:
+                    q_pv += 1
+                    r_pv = q_pv * bp_pv - t_pv
+                if q_pv > 100 and 14 <= q_pv.bit_length() <= 38:
+                    tp_probe_vals.append(q_pv)
+                if r_pv > 100 and 14 <= r_pv.bit_length() <= 38:
+                    tp_probe_vals.append(r_pv)
+    seen_tpv: set[int] = set()
+    for pv in tp_probe_vals:
+        if pv in seen_tpv:
+            continue
+        seen_tpv.add(pv)
+        hits_tp = de._tp_cache.get((pv, has_u, True)) or de._tp_cache.get((pv, False, True)) or ()
+        seen_t_fac: set[int] = set()
+        for d1, d2, _, _, _ in hits_tp[:8]:
+            for f_v in (d1, d2):
+                if 14 <= f_v.bit_length() <= 36 and f_v not in seeds_set and f_v not in seen_t_fac:
+                    seen_t_fac.add(f_v)
+                    tp_freq[f_v] += 1
+    for f_v, cnt in tp_freq.most_common(48):
+        if cnt >= 2:
+            cand_scores[f_v] += cnt * 3
+
+    # Quotient anchors from smallest targets & small dictionary divisors
+    small_divs = [v for v in de.D_sorted[:140] if 2 <= v <= 16384]
+    for ts_i in ts[:8]:
+        for dv in small_divs[:20]:
+            q = (ts_i + (dv >> 1)) // dv
+            if 1000 < q <= vl // 2 and q not in seeds_set:
+                cand_scores[q] += 2
+
+    # Joint Hcub high-bit prefix & target-quotient GCD fundamentals
+    msb_cnt: Counter[int] = Counter()
+    quot_roots: Counter[int] = Counter()
+    for t in ts:
+        bl_t = t.bit_length()
+        for sh_m in (16, 20, 24, 28, 32):
+            if bl_t > sh_m + 6:
+                mv = t >> sh_m
+                if 16 <= mv <= vl // 2 and mv not in seeds_set:
+                    msb_cnt[mv] += 1
+        for dv in small_divs[:12]:
+            q_m = t // dv
+            if q_m > 1000:
+                quot_roots[q_m] += 1
+    for mv, cnt in msb_cnt.most_common(24):
+        if cnt >= 2:
+            cand_scores[mv] += cnt * 4
+    q_list = [q for q, _ in quot_roots.most_common(32)]
+    for ia in range(len(q_list)):
+        for ib in range(ia + 1, min(len(q_list), ia + 12)):
+            gq = math.gcd(q_list[ia], q_list[ib])
+            if 100 < gq <= vl // 2 and gq not in seeds_set:
+                cand_scores[gq] += max(3, gq.bit_length() // 4)
+
+    # Stratified low-cost 18-34b dictionary anchors
+    if de.D_sorted:
+        lo_i = bisect.bisect_left(de.D_sorted, 1 << 18)
+        hi_i = bisect.bisect_right(de.D_sorted, min(vl // 2, 1 << 34))
+        if hi_i > lo_i:
+            span = hi_i - lo_i
+            step = max(1, span // 160)
+            for idx_d in range(lo_i, hi_i, step):
+                v_d = de.D_sorted[idx_d]
+                if v_d not in seeds_set and de.lookup_cost(v_d) <= 10:
+                    cand_scores[v_d] += 1
+
+    cands = [h for h, _ in cand_scores.most_common(240)]
+
+    # Build a small value -> defs cache once for shared pre-multiplication checks
+    def _small_facs(n: int) -> list[int]:
+        out_f: list[int] = []
+        if n <= 3:
+            return out_f
+        for s_k in seed_sorted:
+            if 2 <= s_k <= 64 and (n % s_k) == 0:
+                out_f.append(s_k)
+        for dv in range(2, min(65, n)):
+            if (n % dv) == 0 and dv not in out_f:
+                out_f.append(dv)
+                if len(out_f) >= 8:
+                    break
+        return out_f
+
+    # 2. Evaluate savings per candidate H across all targets (including shared modulo C = t % H)
+    base_costs = {t: _est_cost(t) for t in ts}
+    # Allow H if either cheaply synthesizable directly OR anchorable cleanly from a cheap cluster target
+    cand_plans: dict[int, tuple[int, dict[int, tuple[int, int, str, int]], Optional[int]]] = {}
+    for H in cands:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        h_cost = _est_cost(H)
+        hits_h: dict[int, tuple[int, int, str, int]] = {}
+        rem_cnt: Counter[int] = Counter()
+        for t in ts:
+            if t < H:
+                continue
+            rem_cnt[t % H] += 1
+            q0 = (t + (H >> 1)) // H
+            if q0 < 1 or q0 * H > vl:
+                continue
+            r = abs(t - q0 * H)
+            sgn = "+" if t >= q0 * H else "-"
+            qc = 0 if q0 == 1 else (1 + _est_cost(q0))
+            rc = 0 if r == 0 else (1 + _est_cost(r))
+            save = base_costs[t] - (qc + rc)
+            if save >= 2 or r == 0 or (r > 0 and de.has(r)) or (q0 > 1 and de.has(q0)) or (r * 200 <= t and q0 <= 64):
+                if qc + rc < base_costs[t] or (r * 200 <= t and q0 <= 32):
+                    hits_h[t] = (q0, r, sgn, max(1, base_costs[t] - (qc + rc)))
+        common_c: Optional[int] = None
+        if rem_cnt:
+            c_top, c_freq = rem_cnt.most_common(1)[0]
+            if c_freq >= 3 and c_top > 0:
+                c_cost = _est_cost(c_top)
+                alt_hits: dict[int, tuple[int, int, str, int]] = {}
+                for t in ts:
+                    if t > H and (t % H) == c_top:
+                        q_c = (t - c_top) // H
+                        if q_c >= 1:
+                            sv_c = base_costs[t] - (1 + _est_cost(q_c) + 1)
+                            if sv_c > 0:
+                                alt_hits[t] = (q_c, c_top, "+", sv_c)
+                if len(alt_hits) >= 2 and sum(x[3] for x in alt_hits.values()) > c_cost:
+                    common_c = c_top
+                    for t_k, tup_c in alt_hits.items():
+                        if t_k not in hits_h or tup_c[3] > hits_h[t_k][3]:
+                            hits_h[t_k] = tup_c
+        if len(hits_h) >= 2:
+            # Estimate effective trunk creation cost (min of direct synthesis vs anchor target / q_anchor)
+            anc_c = h_cost
+            for t_a, (qa, ra, _, _) in hits_h.items():
+                if qa <= 32 and qa * H <= vl and ra <= (1 << 24):
+                    c_anc = 2 + (0 if qa == 1 else _est_cost(qa)) + (0 if ra == 0 else _est_cost(ra)) + min(4, base_costs[t_a] // 3)
+                    if c_anc < anc_c:
+                        anc_c = c_anc
+            tot_gain = sum(x[3] for x in hits_h.values()) - anc_c
+            if tot_gain >= 2 or len(hits_h) >= 3:
+                cand_plans[H] = (anc_c, hits_h, common_c)
+
+    # 3. Submodular Set Cover selecting up to 8 complementary trunks/anchors (if any)
+    selected: list[int] = []
+    if cand_plans:
+        best_cov = dict(base_costs)
+        avail_h = list(cand_plans.keys())
+        for _ in range(8):
+            best_h = None
+            best_marg = 2
+            for H in avail_h:
+                h_cost, hits_h, _ = cand_plans[H]
+                marg = -h_cost
+                for t, (_, _, _, save) in hits_h.items():
+                    new_c = base_costs[t] - save
+                    if new_c < best_cov[t]:
+                        marg += best_cov[t] - new_c
+                if marg > best_marg:
+                    best_marg = marg
+                    best_h = H
+            if best_h is None:
+                break
+            selected.append(best_h)
+            avail_h.remove(best_h)
+            _, hits_h, _ = cand_plans[best_h]
+            for t, (_, _, _, save) in hits_h.items():
+                best_cov[t] = min(best_cov[t], base_costs[t] - save)
+
+    # 4. Materialize exact verified DAG recipes & smooth ops for selected trunks/anchors
+    joint_hubs: list[int] = []
+    trunk_recipes: dict[int, list[dict[int, tuple[str, int, int]]]] = defaultdict(list)
+    trunk_ops: dict[int, list[list[tuple[str, int, int, int]]]] = defaultdict(list)
+
+    def _topo_ops_from_defs(dmap: dict[int, tuple[str, int, int]], req_t: int) -> Optional[list[tuple[str, int, int, int]]]:
+        ops_out: list[tuple[str, int, int, int]] = []
+        seen_o = set(seeds_set)
+        rem_d = dict(dmap)
+        while rem_d:
+            prog = False
+            for kv, (op_v, av, bv) in list(rem_d.items()):
+                if av in seen_o and bv in seen_o:
+                    if apply_op(op_v, av, bv, vl) != kv:
+                        return None
+                    ops_out.append((op_v, av, bv, kv))
+                    seen_o.add(kv)
+                    del rem_d[kv]
+                    prog = True
+            if not prog:
+                return None
+        return ops_out if req_t in seen_o else None
+
+    for H in selected:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        _, hits_h, common_c = cand_plans[H]
+        h_defs = _synth_val_defs(H, max_ops=20)
+        anc_mode = False
+        anc_defs_by_t: dict[int, dict[int, tuple[str, int, int]]] = {}
+        if h_defs is None:
+            # Target-anchored recovery of H = (t_anchor -+ r_a) / q_a so large clusters (`1.247B`, `674.6k`) still fire!
+            for t_a, (qa, ra, sgn_a, _) in sorted(hits_h.items(), key=lambda kv: (kv[1][0], kv[1][1])):
+                if qa > 32 or qa * H > vl or (t_a + ra > vl and sgn_a == "-"):
+                    continue
+                qa_d = _synth_val_defs(qa, max_ops=8) if qa > 1 else {}
+                ra_d = _synth_val_defs(ra, max_ops=10) if ra > 0 else {}
+                if qa_d is None or ra_d is None:
+                    continue
+                if ra == 0:
+                    if qa == 1:
+                        continue
+                    h_anc = {**qa_d, H: ("/", t_a, qa)}
+                else:
+                    num_h = (t_a - ra) if sgn_a == "+" else (t_a + ra)
+                    op_inv = "-" if sgn_a == "+" else "+"
+                    if num_h <= 0 or num_h > vl or num_h == t_a:
+                        continue
+                    if qa == 1:
+                        h_anc = {**ra_d, H: (op_inv, t_a, ra)}
+                    else:
+                        if num_h % qa != 0 or (num_h // qa) != H:
+                            continue
+                        h_anc = {**qa_d, **ra_d, num_h: (op_inv, t_a, ra), H: ("/", num_h, qa)}
+                anc_defs_by_t[t_a] = h_anc
+            if not anc_defs_by_t:
+                continue
+            anc_mode = True
+        joint_hubs.append(H)
+        c_defs = _synth_val_defs(common_c, max_ops=16) if common_c is not None else None
+        for t, (q0, r, sgn, _) in hits_h.items():
+            # Choose either seed-built H or best anchor-built H avoiding self-cycle on anchor t
+            use_h_defs = h_defs
+            if use_h_defs is None:
+                use_h_defs = next((hd for ta_k, hd in anc_defs_by_t.items() if ta_k != t), None)
+            if use_h_defs is None:
+                continue
+            q_defs = _synth_val_defs(q0, max_ops=12) if q0 > 1 else {}
+            r_defs = (c_defs if (common_c is not None and r == common_c and c_defs is not None) else _synth_val_defs(r, max_ops=12)) if r > 0 else {}
+            if q_defs is not None and r_defs is not None:
+                comb = dict(use_h_defs)
+                comb.update(q_defs)
+                comb.update(r_defs)
+                prod = q0 * H
+                if q0 > 1 and prod not in seeds_set and prod not in comb:
+                    comb[prod] = ("*", H, q0)
+                if r == 0:
+                    if t not in seeds_set and t not in comb and q0 > 1:
+                        comb[t] = ("*", H, q0)
+                elif t not in seeds_set and t not in comb and (sgn != "-" or prod > r):
+                    comb[t] = (sgn, prod, r)
+                if t in comb and len(comb) <= 32:
+                    if not anc_mode:
+                        ops_t = _topo_ops_from_defs(comb, t)
+                        if ops_t is not None:
+                            trunk_recipes[t].append(comb)
+                            trunk_ops[t].append(ops_t)
+                    else:
+                        trunk_recipes[t].append(comb)
+
+            # Pre-multiplication division compression: t = k * (q'*H +- pre_d) +- rem_post for factors k | q0
+            if q0 >= 2 and r > 0:
+                signed_r = r if sgn == "+" else -r
+                cand_ks = [math.gcd(q0, r)] + _small_facs(q0)
+                seen_k_pm: set[int] = set()
+                for k_f in cand_ks:
+                    if k_f <= 1 or k_f in seen_k_pm or (q0 % k_f) != 0:
+                        continue
+                    seen_k_pm.add(k_f)
+                    qp = q0 // k_f
+                    pre_d = iround_div(signed_r, k_f)
+                    if pre_d == 0:
+                        continue
+                    rem_post = (q0 * H + signed_r) - k_f * (qp * H + pre_d)
+                    if abs(rem_post) > max(64, k_f):
+                        continue
+                    kf_d = _synth_val_defs(k_f, max_ops=8)
+                    qp_d = _synth_val_defs(qp, max_ops=8) if qp > 1 else {}
+                    pd_d = _synth_val_defs(abs(pre_d), max_ops=10)
+                    rp_d = _synth_val_defs(abs(rem_post), max_ops=6) if rem_post != 0 else {}
+                    if kf_d is None or qp_d is None or pd_d is None or rp_d is None:
+                        continue
+                    comb_pm = {**use_h_defs, **kf_d, **qp_d, **pd_d, **rp_d}
+                    base_p = qp * H if qp > 1 else H
+                    if qp > 1 and base_p not in seeds_set and base_p not in comb_pm:
+                        comb_pm[base_p] = ("*", H, qp)
+                    inner = base_p + pre_d
+                    if inner <= 0 or inner > vl:
+                        continue
+                    op_in = "+" if pre_d > 0 else "-"
+                    if inner not in seeds_set and inner not in comb_pm and (op_in != "-" or base_p > abs(pre_d)):
+                        comb_pm[inner] = (op_in, base_p, abs(pre_d))
+                    outer = k_f * inner
+                    if outer <= 0 or outer > vl:
+                        continue
+                    if rem_post == 0:
+                        if t not in seeds_set and t not in comb_pm and apply_op("*", inner, k_f, vl) == t:
+                            comb_pm[t] = ("*", inner, k_f)
+                    else:
+                        if outer not in seeds_set and outer not in comb_pm:
+                            comb_pm[outer] = ("*", inner, k_f)
+                        op_out = "+" if rem_post > 0 else "-"
+                        if t not in seeds_set and t not in comb_pm and apply_op(op_out, outer, abs(rem_post), vl) == t:
+                            comb_pm[t] = (op_out, outer, abs(rem_post))
+                    if t in comb_pm and len(comb_pm) <= 32:
+                        if not anc_mode:
+                            ops_pm = _topo_ops_from_defs(comb_pm, t)
+                            if ops_pm is not None:
+                                trunk_recipes[t].append(comb_pm)
+                                trunk_ops[t].append(ops_pm)
+                        else:
+                            trunk_recipes[t].append(comb_pm)
+
+    # 5. Exact integer LLL multi-target linear relation mining (`k = 4..7` targets)
+    rem_lll = 0.075 if deadline is None else max(0.0, min(0.075, deadline - time.monotonic()))
+    if rem_lll > 0.01:
+        lll_recs, lll_ops, lll_deps = _mine_lll_target_relations(ts, de, base_costs, _synth_val_defs, max_time_s=rem_lll)
+    else:
+        lll_recs, lll_ops, lll_deps = {}, {}, {}
+    for lt, recs_l in lll_recs.items():
+        trunk_recipes[lt].extend(recs_l)
+    for lt, ops_l in lll_ops.items():
+        trunk_ops[lt].extend(ops_l)
+    if out_lll_deps is not None:
+        for lt, ds_l in lll_deps.items():
+            out_lll_deps.setdefault(lt, set()).update(ds_l)
+
+    return joint_hubs, trunk_recipes, trunk_ops
 
 
 def _build_steiner_plan(
@@ -1012,18 +1867,76 @@ def _dag_peak_pressure(
 def _rel_active_key(v: int, active_sorted: list[int], vl: int) -> tuple[int, ...]:
     """Compact relevant-cone key for `_synthesize_best_marginal` memoization."""
     v_bl = v.bit_length()
+    half_bl = v_bl >> 1
     rel = [
         x for x in active_sorted
         if (
-            x <= 4096
+            x <= (1 << 18)
             or x == v
             or abs(x.bit_length() - v_bl) <= 1
+            or (v_bl >= 30 and abs(x.bit_length() - half_bl) <= 2)
             or (x > 1 and v % x == 0)
             or (v > 1 and x > v and x % v == 0)
             or abs(v - x) <= (1 << 18)
         )
     ]
-    return tuple(rel)
+    return (len(active_sorted),) + tuple(rel)
+
+
+def _split_part_ops_cands(
+    val: int,
+    vl: int,
+    active_defs: dict[int, tuple[str, int, int]],
+    active_set: set[int],
+    de: DictEngine,
+    *,
+    allow_tp: bool,
+    tp_min_bits: int = 12,
+    tp_max_bits: int = 38,
+    tp_k: int = 4,
+    allow_naf_gap: bool = False,
+) -> list[list[tuple[str, int, int, int]]]:
+    """
+    Generate and rank op chains for a split quotient/remainder `val` by evaluating both
+    `_naf_ops` and `de.two_pointer` (`D_local U U`) via marginal DAG node cost.
+    """
+    cands: list[list[tuple[str, int, int, int]]] = []
+    naf = _naf_ops(val, vl, de.powers)
+    if naf:
+        cands.append(naf)
+    if allow_tp and tp_min_bits <= val.bit_length() <= tp_max_bits:
+        for d1, d2, prod, g, sg in de.two_pointer(val, K=max(4, tp_k), fast=True)[:max(2, tp_k)]:
+            if prod <= 0 or prod > vl:
+                continue
+            base_p = (
+                []
+                if (prod in active_set or prod in de.seeds_set or de.has(prod))
+                else [("*", d1, d2, prod)]
+            )
+            if g == 0:
+                if base_p:
+                    cands.append(base_p)
+            elif g in active_set or de.has(g):
+                cands.append(base_p + [("+" if sg == 1 else "-", prod, g, val)])
+            elif allow_naf_gap and 0 < g <= (1 << 18):
+                gn = _naf_ops(g, vl, de.powers)
+                if gn and len(gn) <= 5:
+                    cands.append(base_p + gn + [("+" if sg == 1 else "-", prod, g, val)])
+    if len(cands) <= 1:
+        return cands
+    scored: list[tuple[int, int, int, list[tuple[str, int, int, int]]]] = []
+    seen_sig: set[tuple[tuple[str, int, int, int], ...]] = set()
+    for idx_c, cops in enumerate(cands):
+        sig = tuple(cops)
+        if sig in seen_sig:
+            continue
+        seen_sig.add(sig)
+        nd = _sub_dag_new_nodes(cops, active_defs, de, max_nodes=24)
+        if nd is not None and val in nd:
+            ext = sum(1 for _, (_, ax, bx) in nd.items() for x in (ax, bx) if x in active_defs)
+            scored.append((len(nd), -ext, idx_c, cops))
+    scored.sort(key=lambda x: (x[0], x[1], x[2]))
+    return [it[3] for it in scored[:2]] if scored else cands[:1]
 
 
 def _synthesize_best_marginal(
@@ -1194,13 +2107,14 @@ def _synthesize_best_marginal(
         elif n_nd == len(best_added):
             if nd == best_added:
                 return
-            if rank_mode != "ext" and rem_targets:
+            if rank_mode != "ext" and rem_targets and ext <= best_ext + 4:
+                eff_rem_t = rem_targets[:10] if (puzzle_aff < 0.02 and len(rem_targets) > 10) else rem_targets
                 if best_ml is None:
                     best_ml = score_future_delta(
-                        v, best_added, active_defs, seeds, rem_targets, puzzle_aff=puzzle_aff
+                        v, best_added, active_defs, seeds, eff_rem_t, puzzle_aff=puzzle_aff
                     )
                 ml_sc = score_future_delta(
-                    v, nd, active_defs, seeds, rem_targets, puzzle_aff=puzzle_aff
+                    v, nd, active_defs, seeds, eff_rem_t, puzzle_aff=puzzle_aff
                 )
                 if (ml_sc, ext) < (best_ml, best_ext):
                     best_added = nd
@@ -1433,15 +2347,18 @@ def _synthesize_best_marginal(
     nops = _naf_ops(v, vl, de.powers)
     if nops:
         consider_ops(nops)
-    elif de.powers:
+    if de.powers and (best_added is None or len(best_added) > 4):
         S = max(p.bit_length() - 1 for p in de.powers)
         split_shifts: list[int] = [max(1, S - 1)]
-        if depth >= 1 and v.bit_length() >= 40:
-            for sh in (20, 24, 28, 32, 36):
+        if depth >= 1 and v.bit_length() >= 36:
+            half_sh = max(16, v.bit_length() // 2)
+            s_extra = (half_sh, 30, 24, 32) if lns_fast else (half_sh, 30, 28, 32, 24, 20, 36)
+            for sh in s_extra:
                 if sh not in split_shifts:
                     split_shifts.append(sh)
         seen_sq: set[int] = set()
-        for sh in split_shifts:
+        has_u_sp = (de.univ_ctx is not None)
+        for sh_i, sh in enumerate(split_shifts):
             bp = 1 << sh
             if bp not in de.powers or bp <= 1 or bp >= v:
                 continue
@@ -1455,48 +2372,50 @@ def _synthesize_best_marginal(
             if 0 < q * bp <= vl and q not in seen_sq:
                 seen_sq.add(q)
                 q_ok = (q == 1 or q in active_set or de.has(q))
-                qo = [] if q_ok else _naf_ops(q, vl, de.powers)
-                if not q_ok and not qo and depth >= 2 and q.bit_length() <= 32:
-                    tp_q = de.two_pointer(q, K=1, fast=True)
-                    if tp_q:
-                        d1q, d2q, pq, gq, sgq = tp_q[0]
-                        if gq == 0:
-                            qo = [("*", d1q, d2q, pq)]
-                            q_ok = True
-                        elif gq in active_set or de.has(gq):
-                            qo = ([("*", d1q, d2q, pq)] if pq not in active_set else []) + [
-                                ("+" if sgq == 1 else "-", pq, gq, q)
-                            ]
-                            q_ok = True
+                if q_ok:
+                    q_opts: list[list[tuple[str, int, int, int]]] = [[]]
+                else:
+                    q_cached = (q, has_u_sp, True) in de._tp_cache
+                    q_allow_tp = q_cached or (depth >= 2 and (not lns_fast or sh_i <= 2)) or (depth == 1 and has_u_sp and not lns_fast)
+                    q_opts = _split_part_ops_cands(
+                        q, vl, active_defs, active_set, de,
+                        allow_tp=q_allow_tp, tp_max_bits=38, tp_k=4,
+                        allow_naf_gap=(not lns_fast or depth >= 2),
+                    )
                 r_ok = (r == 0 or r in active_set or de.has(r))
-                ro = [] if r_ok else _naf_ops(r, vl, de.powers)
-                if not r_ok and not ro and depth >= 2 and 14 <= r.bit_length() <= 38:
-                    tp_r = de.two_pointer(r, K=2, fast=True)
-                    for d1r, d2r, pr, gr, sgr in tp_r:
-                        if gr == 0:
-                            ro = [("*", d1r, d2r, pr)]
-                            r_ok = True
+                if r_ok:
+                    r_opts: list[list[tuple[str, int, int, int]]] = [[]]
+                else:
+                    r_cached = (r, has_u_sp, True) in de._tp_cache
+                    r_allow_tp = r_cached or (depth >= 2 and (not lns_fast or sh_i <= 2)) or (depth == 1 and has_u_sp and not lns_fast)
+                    r_opts = _split_part_ops_cands(
+                        r, vl, active_defs, active_set, de,
+                        allow_tp=r_allow_tp, tp_max_bits=38, tp_k=4,
+                        allow_naf_gap=(not lns_fast or depth >= 2),
+                    )
+                if q_opts and r_opts:
+                    pair_limit = 3 if (recipe_collector is not None or not lns_fast) else 1
+                    tried_sp = 0
+                    for qo in q_opts:
+                        for ro in r_opts:
+                            if tried_sp >= pair_limit:
+                                break
+                            tried_sp += 1
+                            sub = list(qo)
+                            if q > 1 and (q * bp) not in active_set:
+                                sub.append(("*", q, bp, q * bp))
+                            if r > 0:
+                                sub.extend(ro)
+                                sub.append((sgn, q * bp, r, v))
+                            consider_ops(sub)
+                        if tried_sp >= pair_limit:
                             break
-                        if gr in active_set or de.has(gr):
-                            ro = ([("*", d1r, d2r, pr)] if (pr not in active_set and not de.has(pr)) else []) + [
-                                ("+" if sgr == 1 else "-", pr, gr, r)
-                            ]
-                            r_ok = True
-                            break
-                if (q_ok or qo) and (r_ok or ro):
-                    sub = list(qo)
-                    if q > 1:
-                        sub.append(("*", q, bp, q * bp))
-                    if r > 0:
-                        sub.extend(ro)
-                        sub.append((sgn, q * bp, r, v))
-                    consider_ops(sub)
 
     if depth <= 0 or (best_added is not None and len(best_added) <= 2):
         return _finish(best_added)
 
     # 5. Active-node * D via C99 full-pool anchor_scan + active rational bridges (a // d) * q +- r
-    if depth >= 2 or v.bit_length() >= 24:
+    if depth >= 2 or v.bit_length() >= 30:
         anc_hits = de.anchor_scan(v, active_sorted, K=18)
         seen_prods: set[int] = set()
         tried_ap = 0
@@ -1508,38 +2427,33 @@ def _synthesize_best_marginal(
             if tried_ap > 5:
                 break
             sgn = "+" if sgn_int == 1 else "-"
+            q_sub_cands: list[list[tuple[str, int, int, int]]] = []
             if qq == 1:
-                sub = []
+                q_sub_cands.append([])
             elif de.has(qq) or qq in active_set:
-                sub = [("*", a, qq, prod)] if prod not in active_set else []
+                q_sub_cands.append([("*", a, qq, prod)] if prod not in active_set else [])
             else:
-                qops = _naf_ops(qq, vl, de.powers)
-                if not qops and depth >= 2 and 14 <= qq.bit_length() <= 36:
-                    for d1q, d2q, pq, gq, sgq in de.two_pointer(qq, K=2, fast=True):
-                        if gq == 0:
-                            qops = [("*", d1q, d2q, pq)]
-                            break
-                        if gq in active_set or de.has(gq):
-                            qops = ([("*", d1q, d2q, pq)] if (pq not in active_set and not de.has(pq)) else []) + [
-                                ("+" if sgq == 1 else "-", pq, gq, qq)
-                            ]
-                            break
-                if not qops:
-                    continue
-                sub = qops + [("*", a, qq, prod)]
-            if gap == 0:
-                consider_ops(sub)
-            elif gap in active_set or de.has(gap):
-                consider_ops(sub + [(sgn, prod, gap, v)])
-            elif depth >= 2 and _can_beat_with_missing(sub, gap):
-                res_depth = 1 if tried_ap <= 2 else 0
-                g_added = _synthesize_best_marginal(gap, active_defs, active_sorted, de, depth=res_depth)
-                if g_added is not None:
-                    consider_ops(
-                        list(sub)
-                        + [(op, ax, bx, rx) for rx, (op, ax, bx) in g_added.items()]
-                        + [(sgn, prod, gap, v)]
-                    )
+                q_opts_a = _split_part_ops_cands(
+                    qq, vl, active_defs, active_set, de,
+                    allow_tp=(depth >= 2 or (qq, de.univ_ctx is not None, True) in de._tp_cache),
+                    tp_max_bits=38, tp_k=4, allow_naf_gap=True,
+                )
+                for qops in q_opts_a[:(2 if recipe_collector is not None else 1)]:
+                    q_sub_cands.append(qops + ([("*", a, qq, prod)] if prod not in active_set else []))
+            for sub in q_sub_cands:
+                if gap == 0:
+                    consider_ops(sub)
+                elif gap in active_set or de.has(gap):
+                    consider_ops(sub + [(sgn, prod, gap, v)])
+                elif depth >= 2 and _can_beat_with_missing(sub, gap):
+                    res_depth = 1 if tried_ap <= 2 else 0
+                    g_added = _synthesize_best_marginal(gap, active_defs, active_sorted, de, depth=res_depth)
+                    if g_added is not None:
+                        consider_ops(
+                            list(sub)
+                            + [(op, ax, bx, rx) for rx, (op, ax, bx) in g_added.items()]
+                            + [(sgn, prod, gap, v)]
+                        )
 
     # 5b. Active-target rational bridges: v ≈ (a // d) * q +- r (top-level depth >= 2)
     if depth >= 2 and v > 100 and active_sorted:
@@ -1568,10 +2482,14 @@ def _synthesize_best_marginal(
             prod = base * q
             if q > 1:
                 if q not in active_set and not de.has(q):
-                    qops = _naf_ops(q, vl, de.powers)
-                    if not qops:
+                    q_opts_rb = _split_part_ops_cands(
+                        q, vl, active_defs, active_set, de,
+                        allow_tp=(depth >= 2 or (q, de.univ_ctx is not None, True) in de._tp_cache),
+                        tp_max_bits=36, tp_k=2, allow_naf_gap=False,
+                    )
+                    if not q_opts_rb:
                         continue
-                    sub_r.extend(qops)
+                    sub_r.extend(q_opts_rb[0])
                 if prod not in active_set:
                     sub_r.append(("*", base, q, prod))
             if gap == 0:
@@ -1652,9 +2570,10 @@ def _synthesize_best_marginal(
                 consider_ops(sub_m if sub_m else [("*", a, q, prod)])
             elif r in active_set or de.has(r):
                 consider_ops(sub_m + [(op_r, prod, r, v)])
-            elif mh_rec < 4 and _can_beat_with_missing(sub_m, r):
+            elif mh_rec < (1 if lns_fast else 2) and _can_beat_with_missing(sub_m, r):
                 mh_rec += 1
-                r_added = _synthesize_best_marginal(r, active_defs, active_sorted, de, depth=1)
+                rec_d_m = 1 if (best_added is None or len(best_added) > 6) else 0
+                r_added = _synthesize_best_marginal(r, active_defs, active_sorted, de, depth=rec_d_m)
                 if r_added is not None:
                     consider_ops(
                         list(sub_m)
@@ -1687,10 +2606,11 @@ def _synthesize_best_marginal(
                 unresolved_tp.append((gap.bit_length(), len(unresolved_tp), op_r, gap, sub))
         if unresolved_tp:
             unresolved_tp.sort(key=lambda x: (x[0], x[1]))
-            for _, _, op_r, gap, sub in unresolved_tp[:5]:
+            rec_d_tp = 1 if (best_added is None or len(best_added) > 6) else 0
+            for _, _, op_r, gap, sub in unresolved_tp[:(1 if lns_fast else 3)]:
                 if not _can_beat_with_missing(sub, gap):
                     continue
-                g_added = _synthesize_best_marginal(gap, active_defs, active_sorted, de, depth=1)
+                g_added = _synthesize_best_marginal(gap, active_defs, active_sorted, de, depth=rec_d_tp)
                 if g_added is not None:
                     consider_ops(
                         list(sub)
@@ -1719,9 +2639,10 @@ def _synthesize_best_marginal(
                     consider_ops(sub_ap)
             elif gap in active_set or de.has(gap):
                 consider_ops(sub_ap + [(op_r, prod, gap, v)])
-            elif gap < (1 << 28) and ap_rec < 3 and _can_beat_with_missing(sub_ap, gap):
+            elif gap < (1 << 28) and ap_rec < (1 if lns_fast else 2) and _can_beat_with_missing(sub_ap, gap):
                 ap_rec += 1
-                g_added = _synthesize_best_marginal(gap, active_defs, active_sorted, de, depth=1)
+                rec_d_ap = 1 if (best_added is None or len(best_added) > 6) else 0
+                g_added = _synthesize_best_marginal(gap, active_defs, active_sorted, de, depth=rec_d_ap)
                 if g_added is not None:
                     consider_ops(
                         list(sub_ap)
@@ -1732,8 +2653,10 @@ def _synthesize_best_marginal(
     # 9. C99 Bidirectional Forward-P2 x Backward-Shift/Divisor 3-factor (after shared engines)
     if enable_heavy and (not lns_fast or best_added is None) and depth >= 2 and v.bit_length() >= 28 and de.p2_size > 0 and (best_added is None or len(best_added) > 4):
         allow_rec = (best_added is None or len(best_added) > 7)
-        bi_hits = de.bidir_probe(v, active_sorted, K=14)
+        bi_hits = de.bidir_probe(v, active_sorted, K=(10 if lns_fast else 14), fast=lns_fast)
         bi_rec = 0
+        bi_lim = 1 if lns_fast else 3
+        rec_d_bi = 1 if (best_added is None or len(best_added) > 6) else 0
         for d1, d2, pv, gq, sgn_q, d3, r, sgn_r, sh, sgn_sh, _ in bi_hits:
             gq_known = (gq == 0 or gq in active_set or gq in seeds or de.has(gq))
             r_known = (d3 <= 1 or r == 0 or r in active_set or r in seeds or de.has(r))
@@ -1755,9 +2678,9 @@ def _synthesize_best_marginal(
                 if gq_known:
                     if q not in active_set and q not in seeds:
                         sub_b.append((op_q, pv, gq, q))
-                elif bi_rec < 6:
+                elif bi_rec < bi_lim:
                     bi_rec += 1
-                    ga = _synthesize_best_marginal(gq, active_defs, active_sorted, de, depth=1)
+                    ga = _synthesize_best_marginal(gq, active_defs, active_sorted, de, depth=rec_d_bi)
                     if ga is None:
                         ok_b = False
                     else:
@@ -1779,9 +2702,9 @@ def _synthesize_best_marginal(
                     if r_known:
                         if t2 not in active_set and t2 not in seeds:
                             sub_b.append((op_r, prod3, r, t2))
-                    elif bi_rec < 6:
+                    elif bi_rec < bi_lim:
                         bi_rec += 1
-                        ra = _synthesize_best_marginal(r, active_defs, active_sorted, de, depth=1)
+                        ra = _synthesize_best_marginal(r, active_defs, active_sorted, de, depth=rec_d_bi)
                         if ra is None:
                             ok_b = False
                         else:
@@ -1818,18 +2741,19 @@ def _synthesize_best_marginal(
                 return [(op_r, ax, bx, rx_v) for rx_v, (op_r, ax, bx) in rx.items()]
             return None
 
+        db_max_d = 5 if (not lns_fast and v.bit_length() >= 48 and (best_added is None or len(best_added) > 10)) else 4
         db_hits = de.deep_bidir_probe(
             v, active_sorted,
-            beam_w=(36 if lns_fast else 72),
-            max_depth=(4 if lns_fast else 5),
-            K=(6 if lns_fast else 8),
+            beam_w=(20 if lns_fast else 34),
+            max_depth=db_max_d,
+            K=(4 if lns_fast else 5),
             fast=lns_fast,
         )
         for db_i, dbh in enumerate(db_hits):
             leaf = dbh["leaf"]
             ops_d: list[tuple[str, int, int, int]] = []
             ok_d = True
-            allow_d1 = (db_i < 2 and (best_added is None or len(best_added) > 7))
+            allow_d1 = (db_i == 0 and (best_added is None or len(best_added) > 7))
             p2_info = dbh["p2"]
             if p2_info is not None:
                 d1, d2, gq, sgq = p2_info
@@ -1923,7 +2847,7 @@ def _synthesize_best_marginal(
             # Stage F: Top-step intermediate bypass (re-synthesize top-level child via full depth=1/2)
             # Fixes e.g. isqrt root `435269` taking 12 ops in greedy C99 walk vs 9 ops via TP/smooth.
             stps = dbh["steps"]
-            if db_i < 4 and stps and (best_added is None or len(best_added) >= 7):
+            if db_i < (1 if lns_fast else 3) and stps and (best_added is None or len(best_added) >= 7):
                 top_cut = stps[-1]
                 lk, lsgn, lmul, lrem, lpar = top_cut
                 if lpar == v:
@@ -2193,7 +3117,7 @@ def _solve_hypergraph_milp(
                 sv.parameters.max_time_in_seconds = max(0.05, rem_cp_m)
                 env_w = os.environ.get("SANTA_CPSAT_WORKERS")
                 nw = cpsat_workers if cpsat_workers is not None else (
-                    int(env_w) if env_w and env_w.isdigit() else (1 if len(cp_edges) <= 800 else min(4, max(2, os.cpu_count() or 4)))
+                    int(env_w) if env_w and env_w.isdigit() else (1 if len(cp_edges) <= 800 else min(16, max(2, os.cpu_count() or 4)))
                 )
                 sv.parameters.num_search_workers = max(1, int(nw))
                 status = sv.Solve(m)
@@ -2339,6 +3263,7 @@ def _milp_polish(
     *,
     max_edges: int = 3500,
     time_limit: float = 2.0,
+    cpsat_workers: Optional[int] = None,
 ) -> Optional[dict[int, tuple[str, int, int]]]:
     """
     Formulate a bounded MILP over the union of `cur_defs` and top compact
@@ -2371,7 +3296,7 @@ def _milp_polish(
 
     return _solve_hypergraph_milp(
         targets, seeds_set, edge_set, len(cur_defs),
-        base_defs=cur_defs, time_limit=time_limit, mip_rel_gap=0.005,
+        base_defs=cur_defs, cpsat_workers=cpsat_workers, time_limit=time_limit, mip_rel_gap=0.0,
     )
 
 
@@ -2385,6 +3310,7 @@ def _hypergraph_colgen(
     *,
     max_edges: int = 3600,
     time_limit: float = 2.4,
+    cpsat_workers: Optional[int] = None,
 ) -> Optional[dict[int, tuple[str, int, int]]]:
     """
     Dual/LP-Support Guided Directed Steiner Hypergraph Column Generation + exact MILP.
@@ -2396,7 +3322,8 @@ def _hypergraph_colgen(
         from scipy.optimize import linprog
     except ImportError:
         return _milp_polish(
-            targets, seeds_set, cur_defs, cand_recipes, max_edges=max_edges, time_limit=time_limit
+            targets, seeds_set, cur_defs, cand_recipes,
+            max_edges=max_edges, time_limit=time_limit, cpsat_workers=cpsat_workers,
         )
 
     base_edges: set[tuple[str, int, int, int]] = {
@@ -2470,7 +3397,7 @@ def _hypergraph_colgen(
 
         basis_defs: dict[int, tuple[str, int, int]] = {}
         known: set[int] = set(seeds_set)
-        for _pass in range(6):
+        for _pass in range(max(32, len(cur_defs))):
             progressed = False
             for sw, (op, a, b, res) in scored_edges:
                 if res in known:
@@ -2565,7 +3492,7 @@ def _hypergraph_colgen(
     rem_t = max(0.35, time_limit - (time.monotonic() - t0))
     return _solve_hypergraph_milp(
         targets, seeds_set, edge_set, len(cur_defs),
-        base_defs=cur_defs, time_limit=rem_t, mip_rel_gap=0.005,
+        base_defs=cur_defs, cpsat_workers=cpsat_workers, time_limit=rem_t, mip_rel_gap=0.0,
     )
 
 
@@ -2640,6 +3567,292 @@ def _can_merge_acyclic(
     return True
 
 
+def _compress_private_glue_hubs(
+    cur_defs: dict[int, tuple[str, int, int]],
+    targets: list[int],
+    seeds_set: set[int],
+    de: DictEngine,
+    cand_recipes: dict[int, list[dict[int, tuple[str, int, int]]]],
+    *,
+    accept_fn: Callable[[dict[int, tuple[str, int, int]]], bool],
+    time_budget: float = 0.45,
+) -> dict[int, tuple[str, int, int]]:
+    """
+    Mine single-owner intermediate glue nodes (`14..52b`) across distinct target cones for
+    near-differences, small affine multiples (`dst = q * src +- d`), shifted-window collisions,
+    and shared divisors (`gcd >= 2^12`), collapsing private chains into shared multi-target hubs.
+    """
+    if time_budget < 0.08 or len(cur_defs) < 12 or len(targets) < 3:
+        return cur_defs
+
+    t0 = time.monotonic()
+    t_set = set(targets)
+    vl = de.vl
+    work_d = dict(cur_defs)
+
+    def _compute_users(dmap: dict[int, tuple[str, int, int]]) -> dict[int, set[int]]:
+        u_map: dict[int, set[int]] = defaultdict(set)
+        for tk in targets:
+            stk = [tk]
+            vis = set(seeds_set)
+            while stk:
+                node = stk.pop()
+                if node in vis or node not in dmap:
+                    continue
+                vis.add(node)
+                u_map[node].add(tk)
+                _, pa, pb = dmap[node]
+                stk.append(pa)
+                stk.append(pb)
+        return u_map
+
+    def _strip_subtrees(dmap: dict[int, tuple[str, int, int]], stop_nodes: set[int]) -> dict[int, tuple[str, int, int]]:
+        keep: dict[int, tuple[str, int, int]] = {}
+        stk = [tk for tk in targets if tk not in stop_nodes]
+        vis = set(seeds_set)
+        while stk:
+            node = stk.pop()
+            if node in vis or node in stop_nodes or node not in dmap:
+                continue
+            vis.add(node)
+            op, pa, pb = dmap[node]
+            keep[node] = (op, pa, pb)
+            if pa not in vis and pa not in stop_nodes:
+                stk.append(pa)
+            if pb not in vis and pb not in stop_nodes:
+                stk.append(pb)
+        return keep
+
+    def _synth_small(val: int, base_d: dict[int, tuple[str, int, int]], base_srt: list[int], max_n: int = 10) -> Optional[dict[int, tuple[str, int, int]]]:
+        if val <= 0 or val > vl:
+            return None
+        if val in base_d or val in seeds_set:
+            return {}
+        if val <= 65536 or de.has(val):
+            nops = _naf_ops(val, vl, de.powers) if not de.has(val) else None
+            if nops and len(nops) <= max_n:
+                nd = _sub_dag_new_nodes(nops, base_d, de, max_nodes=max_n)
+                if nd is not None and val in nd:
+                    return nd
+        added = _synthesize_best_marginal(
+            val, base_d, base_srt, de, depth=1, enable_heavy=False, lns_fast=True,
+        )
+        if added is not None and len(added) <= max_n and val in added:
+            return added
+        return None
+
+    for _round in range(2):
+        if (time.monotonic() - t0) > time_budget * 0.78:
+            break
+        users = _compute_users(work_d)
+        glue_nodes: list[tuple[int, int, int]] = []  # (val, priv_est, owner_target)
+        src_pool: list[tuple[int, int]] = []         # (val, single_owner_or_-1)
+        for u, us in users.items():
+            if u in t_set or not (14 <= u.bit_length() <= 52):
+                continue
+            if len(us) == 1:
+                own_t = next(iter(us))
+                src_pool.append((u, own_t))
+                # Quick bound on exclusive single-owner subtree under u
+                seen_p = {u}
+                stk_p = [u]
+                while stk_p and len(seen_p) < 16:
+                    cur_p = stk_p.pop()
+                    d_p = work_d.get(cur_p)
+                    if d_p is None:
+                        continue
+                    for ch_p in (d_p[1], d_p[2]):
+                        if ch_p not in seen_p and ch_p in users and len(users[ch_p]) == 1:
+                            seen_p.add(ch_p)
+                            stk_p.append(ch_p)
+                if len(seen_p) >= 3:
+                    glue_nodes.append((u, len(seen_p), own_t))
+            else:
+                src_pool.append((u, -1))
+
+        if not glue_nodes:
+            break
+
+        owner_map = {u: own for u, _, own in glue_nodes}
+        priv_map = {u: pv for u, pv, _ in glue_nodes}
+        src_pool.sort(key=lambda x: x[0])
+
+        # 1. Affine / differential cross-cone glue candidates
+        aff_cands: list[tuple[int, int, int, int, int, str]] = []
+        n_sp = len(src_pool)
+        for i in range(n_sp):
+            a_v, own_a = src_pool[i]
+            a_bl = a_v.bit_length()
+            for j in range(i + 1, min(n_sp, i + 10)):
+                b_v, own_b = src_pool[j]
+                if own_a != -1 and own_b == own_a:
+                    continue
+                b_bl = b_v.bit_length()
+                diff = b_v - a_v
+                if b_v in priv_map and diff.bit_length() <= b_bl - 7:
+                    sv = priv_map[b_v] - max(1, diff.bit_length() // 3)
+                    if sv >= 2:
+                        aff_cands.append((sv, a_v, b_v, 1, diff, "+"))
+                if a_v in priv_map and diff.bit_length() <= a_bl - 7 and (own_b == -1 or own_b != own_a):
+                    sv = priv_map[a_v] - max(1, diff.bit_length() // 3)
+                    if sv >= 2:
+                        aff_cands.append((sv, b_v, a_v, 1, diff, "-"))
+
+            # Small multiples b_v ≈ q * a_v +- d across private targets
+            if own_a == -1 or a_v in priv_map:
+                for j in range(i + 1, n_sp):
+                    b_v, own_b = src_pool[j]
+                    if b_v not in priv_map or (own_a != -1 and own_b == own_a):
+                        continue
+                    q_est = (b_v + (a_v >> 1)) // a_v
+                    if q_est > 64:
+                        break
+                    if q_est >= 2 and q_est * a_v <= vl:
+                        d_m = abs(b_v - q_est * a_v)
+                        if d_m == 0 or d_m.bit_length() <= b_v.bit_length() - 9:
+                            sv = priv_map[b_v] - (0 if d_m == 0 else max(1, d_m.bit_length() // 3)) - (0 if (q_est & (q_est - 1) == 0) else 2)
+                            if sv >= 2:
+                                aff_cands.append((sv, a_v, b_v, q_est, d_m, "+" if b_v >= q_est * a_v else "-"))
+
+        # Shifted window buckets across private/shared pool
+        for sh_g in (14, 18, 22):
+            bkt_g: dict[int, list[tuple[int, int]]] = defaultdict(list)
+            for u_g, own_g in src_pool:
+                if u_g.bit_length() > sh_g + 4:
+                    bkt_g[u_g >> sh_g].append((u_g, own_g))
+            for grp_g in bkt_g.values():
+                if len(grp_g) >= 2:
+                    a_g, oa_g = grp_g[0]
+                    for b_g, ob_g in grp_g[1:5]:
+                        if oa_g != -1 and oa_g == ob_g:
+                            continue
+                        d_g = b_g - a_g
+                        if b_g in priv_map and 0 < d_g.bit_length() <= b_g.bit_length() - 7:
+                            sv = priv_map[b_g] - max(1, d_g.bit_length() // 3)
+                            if sv >= 2:
+                                aff_cands.append((sv, a_g, b_g, 1, d_g, "+"))
+
+        aff_cands.sort(key=lambda x: (-x[0], x[4], x[2]))
+        seen_dst: set[int] = set()
+        committed_any = False
+
+        for _, src_u, dst_u, q_m, diff_v, sgn in aff_cands[:36]:
+            if (time.monotonic() - t0) > time_budget:
+                break
+            if dst_u in seen_dst or dst_u not in work_d or src_u not in work_d:
+                continue
+            seen_dst.add(dst_u)
+            base_wo = _strip_subtrees(work_d, {dst_u})
+            if src_u not in base_wo or len(work_d) - len(base_wo) < 3:
+                continue
+            base_srt = sorted(set(base_wo.keys()) | seeds_set)
+            bridge: dict[int, tuple[str, int, int]] = {}
+            ok_br = True
+            if q_m > 1:
+                if q_m not in base_wo and q_m not in seeds_set:
+                    add_q = _synth_small(q_m, base_wo, base_srt, max_n=5)
+                    if add_q is None:
+                        ok_br = False
+                    else:
+                        bridge.update(add_q)
+                if ok_br:
+                    prod_v = src_u * q_m
+                    if prod_v > vl:
+                        ok_br = False
+                    elif prod_v not in base_wo and prod_v not in seeds_set and prod_v != dst_u:
+                        bridge[prod_v] = ("*", src_u, q_m)
+            else:
+                prod_v = src_u
+            if not ok_br:
+                continue
+            if diff_v > 0:
+                if diff_v not in base_wo and diff_v not in bridge and diff_v not in seeds_set:
+                    cur_b = dict(base_wo)
+                    cur_b.update(bridge)
+                    add_d = _synth_small(diff_v, cur_b, sorted(set(cur_b) | seeds_set), max_n=max(2, len(work_d) - len(base_wo) - len(bridge) - 2))
+                    if add_d is None:
+                        ok_br = False
+                    else:
+                        bridge.update(add_d)
+                if ok_br and dst_u not in base_wo:
+                    bridge[dst_u] = (sgn, prod_v, diff_v)
+            elif dst_u not in base_wo and q_m > 1:
+                bridge[dst_u] = ("*", src_u, q_m)
+            if not ok_br or dst_u not in bridge:
+                continue
+            cand_all = dict(base_wo)
+            cand_all.update(bridge)
+            cand_p = _prune_dag_local(cand_all, targets, seeds_set)
+            if (
+                len(cand_p) < len(work_d)
+                and all(t in cand_p or t in seeds_set for t in targets)
+                and _can_merge_acyclic({}, cand_p, seeds_set)
+                and accept_fn(cand_p)
+            ):
+                work_d = cand_p
+                committed_any = True
+                own_t = owner_map.get(dst_u)
+                if own_t is not None and own_t in work_d:
+                    cone_t = _prune_dag_local(work_d, [own_t], seeds_set)
+                    if cone_t:
+                        cand_recipes.setdefault(own_t, []).append(cone_t)
+
+        # 2. Cross-cone Glue GCD extraction on heaviest remaining private glue nodes
+        heavy_glue = sorted((it for it in glue_nodes if it[0] in work_d and it[1] >= 4), key=lambda x: (-x[1], x[0]))[:48]
+        gcd_cands: list[tuple[int, int, int, int, int]] = []
+        for ia in range(len(heavy_glue)):
+            ua, pva, oa = heavy_glue[ia]
+            for ib in range(ia + 1, len(heavy_glue)):
+                ub, pvb, ob = heavy_glue[ib]
+                if oa == ob:
+                    continue
+                g_uv = math.gcd(ua, ub)
+                if g_uv >= 4096 and g_uv < ua and g_uv < ub:
+                    qa_g, qb_g = ua // g_uv, ub // g_uv
+                    if qa_g >= 4 and qb_g >= 4 and qa_g.bit_length() <= ua.bit_length() - 10 and qb_g.bit_length() <= ub.bit_length() - 10:
+                        gcd_cands.append((pva + pvb + g_uv.bit_length(), g_uv, ua, ub, oa))
+        gcd_cands.sort(reverse=True)
+        for _, g_uv, ua, ub, oa in gcd_cands[:8]:
+            if (time.monotonic() - t0) > time_budget:
+                break
+            if ua not in work_d or ub not in work_d:
+                continue
+            base_wo = _strip_subtrees(work_d, {ua, ub})
+            if len(work_d) - len(base_wo) < 6:
+                continue
+            cur_b = dict(base_wo)
+            ok_g = True
+            for val_n in (g_uv, ua // g_uv, ub // g_uv):
+                if val_n not in cur_b and val_n not in seeds_set:
+                    add_v = _synth_small(val_n, cur_b, sorted(set(cur_b) | seeds_set), max_n=8)
+                    if add_v is None:
+                        ok_g = False
+                        break
+                    cur_b.update(add_v)
+            if not ok_g:
+                continue
+            cur_b[ua] = ("*", g_uv, ua // g_uv)
+            cur_b[ub] = ("*", g_uv, ub // g_uv)
+            cand_p = _prune_dag_local(cur_b, targets, seeds_set)
+            if (
+                len(cand_p) < len(work_d)
+                and all(t in cand_p or t in seeds_set for t in targets)
+                and _can_merge_acyclic({}, cand_p, seeds_set)
+                and accept_fn(cand_p)
+            ):
+                work_d = cand_p
+                committed_any = True
+                if oa in work_d:
+                    cone_t = _prune_dag_local(work_d, [oa], seeds_set)
+                    if cone_t:
+                        cand_recipes.setdefault(oa, []).append(cone_t)
+
+        if not committed_any:
+            break
+
+    return work_d
+
+
 def _merge_recipe_delta(
     active_defs: dict[int, tuple[str, int, int]],
     active_keys: frozenset[int],
@@ -2679,6 +3892,8 @@ def _collect_target_pair_bridges(
     cand_recipes: dict[int, list[dict[int, tuple[str, int, int]]]],
     *,
     max_pairs: int = 40,
+    deadline: Optional[float] = None,
+    max_synth_calls: int = 48,
 ) -> int:
     """
     Stage F: Populate direct target-to-target and shared-factor bridge recipes
@@ -2686,14 +3901,18 @@ def _collect_target_pair_bridges(
     or connect nearby targets (`tb = ta + d`, `q*ta +- r`, `tb / q`, `gcd(ta, tb)`).
     """
     ts = sorted(set(targets) - seeds_set)
+    if len(ts) > 56:
+        ts = ts[:56]
     if len(ts) < 2:
         return 0
 
     vl = de.vl
     seed_sorted = sorted(seeds_set)
     dict_dag_cache: dict[tuple[int, bool], Optional[dict[int, tuple[str, int, int]]]] = {}
+    synth_used = 0
 
     def _dict_dag(v: int, max_n: int = 10, allow_synth: bool = False) -> Optional[dict[int, tuple[str, int, int]]]:
+        nonlocal synth_used
         if v <= 0 or v > vl:
             return None
         if v in seeds_set:
@@ -2701,17 +3920,24 @@ def _collect_target_pair_bridges(
         ck = (v, False)
         if ck in dict_dag_cache and dict_dag_cache[ck] is not None:
             return dict_dag_cache[ck]
-        if allow_synth and (v, True) in dict_dag_cache:
+        if (v, True) in dict_dag_cache:
             return dict_dag_cache[(v, True)]
-        if de.has(v):
-            d = de.get_dict_def(v)
-            if d is not None:
-                res = _sub_dag_new_nodes([(d[0], d[1], d[2], v)], {}, de, max_nodes=max_n)
-                dict_dag_cache[ck] = res
-                if res is not None:
-                    return res
-        dict_dag_cache[ck] = None
-        if allow_synth and v <= (1 << 28):
+        if ck not in dict_dag_cache:
+            if de.has(v):
+                d = de.get_dict_def(v)
+                if d is not None:
+                    res = _sub_dag_new_nodes([(d[0], d[1], d[2], v)], {}, de, max_nodes=max_n)
+                    dict_dag_cache[ck] = res
+                    if res is not None:
+                        return res
+            dict_dag_cache[ck] = None
+        if (
+            allow_synth
+            and v <= (1 << 20)
+            and synth_used < max_synth_calls
+            and (deadline is None or time.monotonic() < deadline)
+        ):
+            synth_used += 1
             res_s = _synthesize_best_marginal(
                 v, {}, seed_sorted, de, depth=1, enable_heavy=False
             )
@@ -2744,16 +3970,20 @@ def _collect_target_pair_bridges(
     # 1. Exact algebraic bridges over all target pairs (ta < tb)
     close_pairs: list[tuple[int, int, int, int]] = []
     for i in range(len(ts)):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         ta = ts[i]
         b_ta = ta.bit_length()
         for j in range(i + 1, len(ts)):
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             tb = ts[j]
             diff = tb - ta
             close_pairs.append((abs(tb.bit_length() - b_ta), diff, ta, tb))
 
             # Difference bridge (tb = ta + diff, ta = tb - diff)
-            if diff > 0 and ((de.has(diff) and de.lookup_cost(diff) <= 6) or diff <= (1 << 24)):
-                d_dag = _dict_dag(diff, 7, allow_synth=(diff <= (1 << 24)))
+            if diff > 0 and ((de.has(diff) and de.lookup_cost(diff) <= 6) or diff <= (1 << 16)):
+                d_dag = _dict_dag(diff, 7, allow_synth=(diff <= (1 << 16)))
                 if d_dag is not None:
                     if tb not in d_dag and ta not in d_dag:
                         _push(tb, {**d_dag, tb: ("+", ta, diff)})
@@ -2773,12 +4003,15 @@ def _collect_target_pair_bridges(
             else:
                 q0 = tb // ta
                 for qv, op_r, rv in ((q0, "+", tb % ta), (q0 + 1, "-", (q0 + 1) * ta - tb)):
-                    if qv >= 2 and rv > 0 and qv * ta <= vl and de.has(qv) and de.lookup_cost(qv) <= 6:
-                        if (de.has(rv) and de.lookup_cost(rv) <= 6) or (qv <= 65536 and rv <= (1 << 28)):
+                    if qv >= 2 and rv > 0 and qv * ta <= vl and (
+                        (de.has(qv) and de.lookup_cost(qv) <= 8)
+                        or qv <= 65536
+                    ):
+                        if (de.has(rv) and de.lookup_cost(rv) <= 8) or (qv <= 4096 and rv <= (1 << 17)):
                             p = qv * ta
                             if p != ta and p != tb:
-                                q_dag = _dict_dag(qv, 7)
-                                r_dag = _dict_dag(rv, 7, allow_synth=(rv <= (1 << 28)))
+                                q_dag = _dict_dag(qv, 8, allow_synth=(qv <= 4096))
+                                r_dag = _dict_dag(rv, 8, allow_synth=(rv <= (1 << 17)))
                                 if q_dag is not None and r_dag is not None:
                                     rec = {**q_dag, **r_dag}
                                     if ta not in rec and p not in rec and tb not in rec and (op_r != "-" or p > rv):
@@ -2809,6 +4042,96 @@ def _collect_target_pair_bridges(
                             if tb not in rec2:
                                 rec2[tb] = ("*", g, q2)
                                 _push(tb, rec2)
+
+            # Pre-multiplication & Overshoot-Division Target Bridges:
+            # Check tb = k * (p' * ta +- pre_d) +- rem and tb = (p * ta +- err) / q
+            q_rnd = max(1, (tb + (ta >> 1)) // ta)
+            if 2 <= q_rnd <= 250 and q_rnd * ta <= vl:
+                delta_ex = tb - q_rnd * ta
+                cand_facs: set[int] = set()
+                if delta_ex != 0:
+                    g_qd = math.gcd(q_rnd, abs(delta_ex))
+                    if g_qd > 1:
+                        cand_facs.add(g_qd)
+                for s_f in seed_sorted:
+                    if 2 <= s_f <= 64 and (q_rnd % s_f) == 0:
+                        cand_facs.add(s_f)
+                for dv_f in range(2, min(33, q_rnd)):
+                    if (q_rnd % dv_f) == 0:
+                        cand_facs.add(dv_f)
+                for k_f in sorted(cand_facs):
+                    pp = q_rnd // k_f
+                    pre_d = iround_div(delta_ex, k_f)
+                    if pre_d == 0:
+                        continue
+                    base_in = pp * ta if pp > 1 else ta
+                    inner = base_in + pre_d
+                    if inner <= 0 or inner > vl:
+                        continue
+                    rem_post = tb - k_f * inner
+                    if abs(rem_post) > max(64, k_f) or (abs(pre_d) > (1 << 18) and not de.has(abs(pre_d))):
+                        continue
+                    k_d = _dict_dag(k_f, 6, allow_synth=(k_f <= 1024))
+                    pp_d = (_dict_dag(pp, 6, allow_synth=(pp <= 1024)) if pp > 1 else {})
+                    pd_d = _dict_dag(abs(pre_d), 8, allow_synth=(abs(pre_d) <= (1 << 16)))
+                    rp_d = (_dict_dag(abs(rem_post), 6, allow_synth=True) if rem_post != 0 else {})
+                    if k_d is not None and pp_d is not None and pd_d is not None and rp_d is not None:
+                        rec_pm = {**k_d, **pp_d, **pd_d, **rp_d}
+                        if pp > 1 and base_in not in rec_pm and base_in not in seeds_set and base_in != tb:
+                            rec_pm[base_in] = ("*", ta, pp)
+                        op_in = "+" if pre_d > 0 else "-"
+                        if (op_in != "-" or base_in > abs(pre_d)) and inner not in rec_pm and inner not in seeds_set and inner != ta and inner != tb:
+                            rec_pm[inner] = (op_in, base_in, abs(pre_d))
+                        outer = k_f * inner
+                        if rem_post == 0:
+                            if tb not in rec_pm and ta not in rec_pm and apply_op("*", inner, k_f, vl) == tb:
+                                rec_pm[tb] = ("*", inner, k_f)
+                                _push(tb, rec_pm)
+                        elif outer <= vl and outer != tb and outer not in rec_pm and outer not in seeds_set:
+                            rec_pm[outer] = ("*", inner, k_f)
+                            op_out = "+" if rem_post > 0 else "-"
+                            if (op_out != "-" or outer > abs(rem_post)) and tb not in rec_pm and ta not in rec_pm:
+                                rec_pm[tb] = (op_out, outer, abs(rem_post))
+                                _push(tb, rec_pm)
+
+            # Perturbed rational convergent bridges: tb = (p * ta +- err) / q and symmetric reverse
+            if ta > 1000 and tb > ta:
+                p0, q_0, p1, q_1 = 0, 1, 1, 0
+                x_cf, y_cf = tb, ta
+                cf_added = 0
+                while y_cf > 0 and cf_added < 3:
+                    k_cf = x_cf // y_cf
+                    p2, q2 = k_cf * p1 + p0, k_cf * q_1 + q_0
+                    if q2 > 24 or p2 > 250:
+                        break
+                    p0, q_0, p1, q_1 = p1, q_1, p2, q2
+                    x_cf, y_cf = y_cf, x_cf - k_cf * y_cf
+                    if q_1 >= 2 and p1 >= 2 and max(p1 * ta, q_1 * tb) <= vl:
+                        err_cf = abs(q_1 * tb - p1 * ta)
+                        if err_cf * 200 <= q_1 * tb and (err_cf <= (1 << 17) or de.has(err_cf)):
+                            p_d = _dict_dag(p1, 6, allow_synth=True)
+                            q_d = _dict_dag(q_1, 6, allow_synth=True)
+                            e_d = (_dict_dag(err_cf, 8, allow_synth=(err_cf <= (1 << 16))) if err_cf > 0 else {})
+                            if p_d is not None and q_d is not None and e_d is not None:
+                                rec_cf = {**p_d, **q_d, **e_d}
+                                lhs = p1 * ta
+                                rhs = q_1 * tb
+                                if ta not in rec_cf and tb not in rec_cf and lhs != ta and lhs != tb:
+                                    if lhs not in rec_cf and lhs not in seeds_set:
+                                        rec_cf[lhs] = ("*", ta, p1)
+                                    if err_cf == 0:
+                                        if tb not in rec_cf:
+                                            rec_cf[tb] = ("/", lhs, q_1)
+                                            _push(tb, rec_cf)
+                                            cf_added += 1
+                                    elif rhs != lhs and rhs not in rec_cf and rhs not in seeds_set:
+                                        op_cf = "+" if rhs > lhs else "-"
+                                        if op_cf != "-" or lhs > err_cf:
+                                            rec_cf[rhs] = (op_cf, lhs, err_cf)
+                                            if tb not in rec_cf:
+                                                rec_cf[tb] = ("/", rhs, q_1)
+                                                _push(tb, rec_cf)
+                                                cf_added += 1
 
     # 2. C99 1-op probe against close-bitlength neighbor targets
     close_pairs.sort()
@@ -3125,7 +4448,8 @@ def _ordering_beam_synthesis(
             ext_r = sum(1 for _, (_, ax, bx) in rc_new.items() for x in (ax, bx) if x in act_keys)
             opts.append((mc, ext_r, 0.0, rc_new))
 
-        if (not opts or allow_synth) and (time.monotonic() - t0) < time_budget * 0.85:
+        min_pool_mc = min((o[0] for o in opts), default=999)
+        if (not opts or allow_synth or min_pool_mc > 6) and (time.monotonic() - t0) < time_budget * 0.85:
             fresh = _synthesize_best_marginal(
                 t,
                 act_defs,
@@ -3607,9 +4931,16 @@ def _window_hypergraph_lns(
                     seq_set.update(add_s.keys())
                     seq_sorted = sorted(seq_set)
 
-        if len(pool_edges) <= cur_sub_len or len(pool_edges) > 2200:
+        if len(pool_edges) <= cur_sub_len:
             no_improve += 1
             continue
+        if len(pool_edges) > 2200:
+            base_sub_edges = {(op, a, b, res) for res, (op, a, b) in baseline_sub.items()}
+            extras_w = sorted(
+                (e for e in pool_edges if e not in base_sub_edges),
+                key=lambda e: (0 if e[3] in cl_set else 1, e[3].bit_length(), e),
+            )
+            pool_edges = base_sub_edges | set(extras_w[: max(0, 2200 - len(base_sub_edges))])
 
         win_opt = _solve_hypergraph_milp(
             cl_list, free_set, pool_edges, cur_sub_len,
@@ -3705,11 +5036,12 @@ def _superopt_windows(
                             dup_starts.append(st_i)
         scan_starts = (dup_starts + [si for si in range(0, n - 4, 3) if si not in seen_starts])[:max_windows]
 
+        from src.sa_engine import exact_window_superopt_steps
         did_any = False
         for i in scan_starts:
             if (time.monotonic() - t0) >= time_budget:
                 break
-            for w in (6, 9, 12, 16):
+            for w in (4, 6, 9, 12, 16, 20):
                 j = i + w
                 if j > n:
                     continue
@@ -3731,33 +5063,37 @@ def _superopt_windows(
 
                 in_vals = sorted({v for v in in_regs if v is not None and v > 0})
                 req_vals = sorted(out_vals_needed - set(in_vals))
-                if not req_vals or len(req_vals) > 6 or len(in_vals) >= 110:
+                if not req_vals or len(req_vals) > 6 or len(in_vals) > max(n_regs, 64):
                     continue
                 if len([r for r in range(n_regs) if r not in preserved_regs]) < len(req_exit_map) + 2:
                     continue
 
-                win_puz = Puzzle(puzzle.id, in_vals, req_vals, vl, registers=n_regs)
-                bw_use = 48 if len(req_vals) >= 4 else 64
-                sub_prog = solve_value_beam(
-                    win_puz, beam_w=bw_use, max_steps=w - 1, local_ctx=de.ctx, use_univ=has_u
-                )
-                if sub_prog is None or len(sub_prog) >= w:
-                    continue
-
-                w_regs: list[Optional[int]] = [None] * n_regs
-                for si, sv in enumerate(in_vals):
-                    w_regs[si] = sv
-                chron: list[tuple[str, int, int, int]] = []
-                valid_w = True
-                for ins_s in sub_prog:
-                    va, vb = w_regs[ins_s.src1], w_regs[ins_s.src2]
-                    vr = apply_op(ins_s.op, va, vb, vl) if (va is not None and vb is not None) else None
-                    if va is None or vb is None or vr is None:
-                        valid_w = False
-                        break
-                    w_regs[ins_s.dst] = vr
-                    chron.append((ins_s.op, va, vb, vr))
-                if not valid_w:
+                chron = exact_window_superopt_steps(in_vals, req_vals, vl, max_steps=min(w - 1, 6))
+                if chron is None and w >= 6:
+                    win_puz = Puzzle(puzzle.id, in_vals, req_vals, vl, registers=n_regs)
+                    bw_use = 48 if len(req_vals) >= 4 else 64
+                    sub_prog = solve_value_beam(
+                        win_puz, beam_w=bw_use, max_steps=w - 1, local_ctx=de.ctx, use_univ=has_u
+                    )
+                    if sub_prog is None or len(sub_prog) >= w:
+                        continue
+                    w_regs: list[Optional[int]] = [None] * n_regs
+                    for si, sv in enumerate(in_vals):
+                        w_regs[si] = sv
+                    chron_b: list[tuple[str, int, int, int]] = []
+                    valid_w = True
+                    for ins_s in sub_prog:
+                        va, vb = w_regs[ins_s.src1], w_regs[ins_s.src2]
+                        vr = apply_op(ins_s.op, va, vb, vl) if (va is not None and vb is not None) else None
+                        if va is None or vb is None or vr is None:
+                            valid_w = False
+                            break
+                        w_regs[ins_s.dst] = vr
+                        chron_b.append((ins_s.op, va, vb, vr))
+                    if not valid_w:
+                        continue
+                    chron = chron_b
+                if chron is None or len(chron) >= w:
                     continue
 
                 last_v_use: dict[int, int] = {}
@@ -3792,7 +5128,9 @@ def _superopt_windows(
                                 break
                     if dst is None:
                         for r in range(n_regs):
-                            if r in preserved_regs or r in req_exit_map:
+                            if r in preserved_regs:
+                                continue
+                            if r in req_exit_map and sim_phys[r] == req_exit_map[r]:
                                 continue
                             cv = sim_phys[r]
                             if cv is None or (last_v_use.get(cv, -1) <= ci and cv not in req_exit_map.values()):
@@ -3941,16 +5279,16 @@ def _egraph_rewrite_pass(
         pk_new, _ = _dag_peak_pressure(cand_d, targets, seeds_set, n_regs)
         if pk_new <= n_regs - 5 and pk_new <= pk_cur:
             return True
-        if live_check_cnt >= 6 or pk_new > pk_cur + 3:
+        if live_check_cnt >= 12 or pk_new > pk_cur + 4:
             return False
         live_check_cnt += 1
         try:
             if compiled_ref_len is None:
                 rem_eg_c = max(0.06, time_budget - (time.monotonic() - t0))
-                c0 = remove_dead_ops(puzzle, compile_dag(puzzle, cur, n_trials=8, max_time_s=min(0.16, rem_eg_c)))
+                c0 = remove_dead_ops(puzzle, compile_dag(puzzle, cur, n_trials=16, max_time_s=min(0.24, rem_eg_c)))
                 compiled_ref_len = len(c0)
             rem_eg_c = max(0.06, time_budget - (time.monotonic() - t0))
-            c_new = remove_dead_ops(puzzle, compile_dag(puzzle, cand_d, n_trials=8, max_time_s=min(0.16, rem_eg_c)))
+            c_new = remove_dead_ops(puzzle, compile_dag(puzzle, cand_d, n_trials=16, max_time_s=min(0.24, rem_eg_c)))
             if len(c_new) <= compiled_ref_len and verify_program(puzzle, c_new).valid:
                 compiled_ref_len = len(c_new)
                 return True
@@ -3960,7 +5298,7 @@ def _egraph_rewrite_pass(
         return False
 
     # Deterministic private-cone distributive/associative sweeps first (preserves canonical factorings)
-    max_py_sweeps = min(max_sweeps, 2)
+    max_py_sweeps = min(max_sweeps, 4)
 
     for _sweep in range(max_py_sweeps):
         if (time.monotonic() - t0) >= time_budget:
@@ -4123,6 +5461,302 @@ def _egraph_rewrite_pass(
     return cur
 
 
+def _generate_diverse_trace_portfolio(
+    puzzle: Puzzle,
+    targets: list[int],
+    seeds_set: set[int],
+    de: DictEngine,
+    cur_defs: dict[int, tuple[str, int, int]],
+    cand_recipes: dict[int, list[dict[int, tuple[str, int, int]]]],
+    smooth_map: dict[int, list[list[tuple[str, int, int, int]]]],
+    cur_topo_targets: list[int],
+    *,
+    n_traces: int = 36,
+    time_budget: float = 0.95,
+    sa_threads: int = 1,
+) -> list[dict[int, tuple[str, int, int]]]:
+    """
+    Generate a diverse portfolio of valid acyclic DAG traces (`24-48` structures)
+    in bounded wall time by:
+      1. Closing cached `cand_recipes` & `smooth_map` cones down to `seeds_set` via `cur_defs`/`de`
+      2. Generating hub-exclusion perturbations dropping shared hubs from `cur_defs`
+      3. Sampling stochastic recipe-jittered orderings over closed cones (<1ms/trace)
+      4. Running fast randomized SetWalk restarts when budget permits
+    """
+    import random
+
+    t0 = time.monotonic()
+    req_all = [t for t in targets if t not in seeds_set]
+    if len(req_all) < 2 or time_budget < 0.10:
+        return []
+
+    max_keep_len = len(cur_defs) + 32
+    seen_sigs: set[tuple[tuple[int, str, int, int], ...]] = {
+        tuple(sorted((k, op, a, b) for k, (op, a, b) in cur_defs.items()))
+    }
+    traces: list[dict[int, tuple[str, int, int]]] = []
+
+    def _add_trace(d_raw: Optional[dict[int, tuple[str, int, int]]]) -> None:
+        if not d_raw or len(d_raw) > max_keep_len:
+            return
+        d_p = _prune_dag_local(d_raw, targets, seeds_set)
+        if len(d_p) > max_keep_len or not all(t in d_p or t in seeds_set for t in targets):
+            return
+        sig = tuple(sorted((k, op, a, b) for k, (op, a, b) in d_p.items()))
+        if sig not in seen_sigs:
+            seen_sigs.add(sig)
+            traces.append(d_p)
+
+    # Pre-close all target recipes to `seeds_set` so any target permutation recombines in O(|rc|)
+    closed_pool: dict[int, list[dict[int, tuple[str, int, int]]]] = {}
+    pool_sigs: dict[int, set[tuple[tuple[int, str, int, int], ...]]] = {}
+    seed_sorted_dp = sorted(seeds_set)
+    gap_synth_cache: dict[int, Optional[dict[int, tuple[str, int, int]]]] = {}
+
+    def _close_to_seeds(
+        tgt: int, raw_rc: dict[int, tuple[str, int, int]], max_sz: int = 44
+    ) -> Optional[dict[int, tuple[str, int, int]]]:
+        cone = dict(raw_rc)
+        stk = [u for _, (_, a, b) in raw_rc.items() for u in (a, b) if u not in seeds_set and u not in cone]
+        vis = set(cone.keys()) | seeds_set
+        while stk:
+            u = stk.pop()
+            if u in vis:
+                continue
+            vis.add(u)
+            ddef = cur_defs.get(u) or de.get_dict_def(u)
+            if ddef is None or ddef[1] == u or ddef[2] == u:
+                return None
+            cone[u] = ddef
+            if len(cone) > max_sz:
+                return None
+            if ddef[1] not in vis:
+                stk.append(ddef[1])
+            if ddef[2] not in vis:
+                stk.append(ddef[2])
+        cone_p = _prune_dag_local(cone, [tgt], seeds_set)
+        if tgt not in cone_p or len(cone_p) > max_sz:
+            return None
+        return cone_p if _can_merge_acyclic({}, cone_p, seeds_set) else None
+
+    for t in req_all:
+        base_c = _prune_dag_local(cur_defs, [t], seeds_set)
+        lst_c: list[dict[int, tuple[str, int, int]]] = []
+        sigs_c: set[tuple[tuple[int, str, int, int], ...]] = set()
+        if t in base_c:
+            lst_c.append(base_c)
+            sigs_c.add(tuple(sorted((k, op, a, b) for k, (op, a, b) in base_c.items())))
+        lim_c = max(36, len(base_c) + 18) if base_c else 44
+        for rc in cand_recipes.get(t, [])[:16]:
+            cl = _close_to_seeds(t, rc, max_sz=lim_c)
+            if cl is not None:
+                sg = tuple(sorted((k, op, a, b) for k, (op, a, b) in cl.items()))
+                if sg not in sigs_c:
+                    sigs_c.add(sg)
+                    lst_c.append(cl)
+        for ops_s in smooth_map.get(t, [])[:4]:
+            nd_s = _sub_dag_new_nodes(ops_s, {}, de, max_nodes=lim_c)
+            if nd_s is not None:
+                cl = _close_to_seeds(t, nd_s, max_sz=lim_c)
+                if cl is not None:
+                    sg = tuple(sorted((k, op, a, b) for k, (op, a, b) in cl.items()))
+                    if sg not in sigs_c:
+                        sigs_c.add(sg)
+                        lst_c.append(cl)
+        # Harvest distinct factor/quotient decompositions already cached in de._tp_cache / _mitm_cache
+        for cache_key in ((t, de.univ_ctx is not None, False), (t, de.univ_ctx is not None, True), (t, False, False)):
+            for tp_item in (de._tp_cache.get(cache_key) or ())[:8]:
+                d1, d2, prod, gap, sgn = tp_item
+                ops_tp = [("*", d1, d2, prod)] if prod not in seeds_set and not de.has(prod) else []
+                if gap == 0:
+                    if not ops_tp:
+                        ddef_p = de.get_dict_def(t)
+                        if ddef_p is not None:
+                            ops_tp = [(ddef_p[0], ddef_p[1], ddef_p[2], t)]
+                elif gap in seeds_set or gap in cur_defs or de.has(gap):
+                    ops_tp.append(("+" if sgn == 1 else "-", prod, gap, t))
+                elif gap <= (1 << 28):
+                    if gap not in gap_synth_cache:
+                        ng = _naf_ops(gap, de.vl, de.powers) if gap <= 65536 else None
+                        if ng:
+                            gap_synth_cache[gap] = _sub_dag_new_nodes(ng, {}, de, max_nodes=16)
+                        else:
+                            gap_synth_cache[gap] = _synthesize_best_marginal(
+                                gap, {}, seed_sorted_dp, de, depth=1, enable_heavy=False, lns_fast=True
+                            )
+                    gd_tp = gap_synth_cache[gap]
+                    if not gd_tp:
+                        continue
+                    ops_tp.extend((opg, ag, bg, rg) for rg, (opg, ag, bg) in gd_tp.items())
+                    ops_tp.append(("+" if sgn == 1 else "-", prod, gap, t))
+                else:
+                    continue
+                if ops_tp:
+                    nd_tp = _sub_dag_new_nodes(ops_tp, {}, de, max_nodes=lim_c)
+                    if nd_tp is not None:
+                        cl = _close_to_seeds(t, nd_tp, max_sz=lim_c)
+                        if cl is not None:
+                            sg = tuple(sorted((k, op, a, b) for k, (op, a, b) in cl.items()))
+                            if sg not in sigs_c:
+                                sigs_c.add(sg)
+                                lst_c.append(cl)
+                                if len(lst_c) >= 12:
+                                    break
+            if len(lst_c) >= 12:
+                break
+        for mitm_item in (de._mitm_cache.get((t, de.univ_ctx is not None)) or ())[:6]:
+            if len(lst_c) >= 14:
+                break
+            ma, mq, mr, msgn, _ = mitm_item
+            mprod = ma * mq
+            if mprod <= 0 or mprod > de.vl:
+                continue
+            ops_m = [("*", ma, mq, mprod)]
+            if mr > 0:
+                if not (mr in seeds_set or mr in cur_defs or de.has(mr)):
+                    if mr > (1 << 28):
+                        continue
+                    if mr not in gap_synth_cache:
+                        nm = _naf_ops(mr, de.vl, de.powers) if mr <= 65536 else None
+                        if nm:
+                            gap_synth_cache[mr] = _sub_dag_new_nodes(nm, {}, de, max_nodes=16)
+                        else:
+                            gap_synth_cache[mr] = _synthesize_best_marginal(
+                                mr, {}, seed_sorted_dp, de, depth=1, enable_heavy=False, lns_fast=True
+                            )
+                    gd_m = gap_synth_cache[mr]
+                    if not gd_m:
+                        continue
+                    ops_m.extend((opg, ag, bg, rg) for rg, (opg, ag, bg) in gd_m.items())
+                ops_m.append(("+" if msgn == 1 else "-", mprod, mr, t))
+            nd_m = _sub_dag_new_nodes(ops_m, {}, de, max_nodes=lim_c)
+            if nd_m is not None:
+                cl = _close_to_seeds(t, nd_m, max_sz=lim_c)
+                if cl is not None:
+                    sg = tuple(sorted((k, op, a, b) for k, (op, a, b) in cl.items()))
+                    if sg not in sigs_c:
+                        sigs_c.add(sg)
+                        lst_c.append(cl)
+        closed_pool[t] = lst_c
+        pool_sigs[t] = sigs_c
+
+    # 1. Hub-exclusion perturbed DAGs (only re-synthesizes direct consumers of banned hub)
+    req_set = set(req_all)
+    hub_use: Counter[int] = Counter()
+    for _, (_, ax, bx) in cur_defs.items():
+        if ax not in seeds_set and ax not in req_set:
+            hub_use[ax] += 1
+        if bx not in seeds_set and bx not in req_set and bx != ax:
+            hub_use[bx] += 1
+    ban_cands = [h for h, cnt in hub_use.most_common(6) if cnt >= 2]
+    for h_ban in ban_cands[:4]:
+        if (time.monotonic() - t0) > time_budget * 0.45 or len(traces) >= n_traces:
+            break
+        act_defs: dict[int, tuple[str, int, int]] = {}
+        act_keys: set[int] = set(seeds_set)
+        ok_b = True
+        for t in (cur_topo_targets or req_all):
+            if t in act_keys:
+                continue
+            picked: Optional[dict[int, tuple[str, int, int]]] = None
+            best_sc = (10**9, 0)
+            for rc in closed_pool.get(t, ()):
+                if h_ban in rc:
+                    continue
+                rc_new = {k: v for k, v in rc.items() if k not in act_keys}
+                if t in rc_new and _can_merge_acyclic(act_defs, rc_new, seeds_set):
+                    sc = (len(rc_new), -sum(1 for _, (_, a, b) in rc_new.items() for x in (a, b) if x in act_defs))
+                    if sc < best_sc:
+                        best_sc = sc
+                        picked = rc_new
+            if picked is None:
+                ban_sorted = sorted(k for k in act_keys if k != h_ban)
+                syn_b = _synthesize_best_marginal(
+                    t, act_defs, ban_sorted, de, depth=1,
+                    extra_cands=smooth_map.get(t), enable_heavy=False, lns_fast=True,
+                )
+                if syn_b and h_ban not in syn_b and _can_merge_acyclic(act_defs, syn_b, seeds_set):
+                    picked = syn_b
+            if not picked:
+                ok_b = False
+                break
+            act_defs.update(picked)
+            act_keys.update(picked.keys())
+        if ok_b:
+            _add_trace(act_defs)
+
+    # 2. Fast stochastic recipe-jittered orderings over closed cones (<1ms per trace)
+    rng = random.Random(202607 + len(req_all) * 31 + (sum(req_all) & 0xFFFF))
+    by_bits = sorted(req_all, key=lambda x: (x.bit_length(), x))
+    base_orders = [
+        list(cur_topo_targets or req_all),
+        by_bits,
+        list(reversed(by_bits)),
+        by_bits[::2] + by_bits[1::2],
+    ]
+    n_stoch_lim = min(n_traces, len(traces) + 30)
+    for tr_i in range(60):
+        if (time.monotonic() - t0) > time_budget * 0.78 or len(traces) >= n_stoch_lim:
+            break
+        if tr_i < len(base_orders):
+            ord_t = list(base_orders[tr_i])
+        else:
+            ord_t = list(base_orders[tr_i % len(base_orders)])
+            win_k = max(2, min(6, len(ord_t) // 3))
+            for _ in range(max(2, len(ord_t) // 2)):
+                ia = rng.randrange(len(ord_t))
+                ib = min(len(ord_t) - 1, max(0, ia + rng.randint(-win_k, win_k)))
+                ord_t[ia], ord_t[ib] = ord_t[ib], ord_t[ia]
+
+        act_defs = {}
+        act_keys = set(seeds_set)
+        ok_t = True
+        for t in ord_t:
+            if t in act_keys:
+                continue
+            opts_t: list[tuple[int, dict[int, tuple[str, int, int]]]] = []
+            for rc in closed_pool.get(t, ()):
+                rc_new = {k: v for k, v in rc.items() if k not in act_keys}
+                if t in rc_new and _can_merge_acyclic(act_defs, rc_new, seeds_set):
+                    opts_t.append((len(rc_new), rc_new))
+            if not opts_t:
+                base_c = _prune_dag_local(cur_defs, [t], seeds_set)
+                rc_new = {k: v for k, v in base_c.items() if k not in act_keys}
+                if t in rc_new and _can_merge_acyclic(act_defs, rc_new, seeds_set):
+                    opts_t.append((len(rc_new), rc_new))
+            if not opts_t:
+                ok_t = False
+                break
+            opts_t.sort(key=lambda x: x[0])
+            top_lim = opts_t[0][0] + (3 if tr_i % 3 == 2 else 2)
+            pool_c = [rc_o for c_o, rc_o in opts_t if c_o <= top_lim][:4]
+            pick_rc = pool_c[0] if (len(pool_c) == 1 or rng.random() < 0.40) else rng.choice(pool_c)
+            act_defs.update(pick_rc)
+            act_keys.update(pick_rc.keys())
+        if ok_t:
+            _add_trace(act_defs)
+
+    # 3. Fast SetWalk structural restarts on top distinct traces
+    rem_sw = time_budget - (time.monotonic() - t0)
+    if rem_sw >= 0.14 and len(cur_defs) <= 420 and len(traces) < n_traces:
+        try:
+            from src.setwalk_engine import setwalk_optimize_defs
+            seed_pool = [cur_defs] + traces[:3]
+            for d_seed in seed_pool:
+                rem_s = time_budget - (time.monotonic() - t0)
+                if rem_s < 0.12 or len(traces) >= n_traces:
+                    break
+                sw_res = setwalk_optimize_defs(
+                    puzzle, d_seed, time_budget=min(0.18, rem_s),
+                    enable_pass3=False, n_threads=max(1, int(sa_threads)),
+                )
+                _add_trace(sw_res)
+        except Exception:
+            pass
+
+    return traces
+
+
 def _solve_u_mode(
     puzzle: Puzzle,
     de: DictEngine,
@@ -4138,11 +5772,14 @@ def _solve_u_mode(
     puzzle_aff: float,
     _superopt_s: Optional[float] = None,
     gpu_seed_recipes: Optional[dict[int, list[dict[int, tuple[str, int, int]]]]] = None,
+    live_gpu_edges: Optional[list[tuple[str, int, int, int]]] = None,
+    initial_gpu_edge_count: int = 0,
     out_variants: Optional[list[dict[int, tuple[str, int, int]]]] = None,
     out_progs: Optional[list[list[Instruction]]] = None,
     sa_threads: int = 1,
     skip_internal_gpu: bool = False,
     t_deadline: Optional[float] = None,
+    warm_init_defs: Optional[dict[int, tuple[str, int, int]]] = None,
 ) -> Optional[list[Instruction]]:
     """Run one complete synthesis, LNS, hypergraph MILP, compiler, and superopt pass for `allow_u`."""
     from src.verifier import verify_program
@@ -4150,13 +5787,49 @@ def _solve_u_mode(
 
     de.set_allow_univ(allow_u)
     st_pair_cost, st_hubs, st_lns_pairs = _build_steiner_plan(targets, steiner_bridges, de)
+    live_gpu_seen_n = [int(initial_gpu_edge_count)]
+
+    def _inject_gpu_seed_recs(
+        g_recs: Optional[dict[int, list[dict[int, tuple[str, int, int]]]]],
+        dst_crec: dict[int, list[dict[int, tuple[str, int, int]]]],
+        dst_smap: dict[int, list[list[tuple[str, int, int, int]]]],
+    ) -> None:
+        if not g_recs:
+            return
+        for gt, gl in g_recs.items():
+            # Only inject ultra-compact GPU seed recipes (<=8 ops in pool, <=6 ops in smooth shortcuts)
+            # so isolated BFS trees never suppress cross-target active-DAG sharing in _ordering_beam_synthesis.
+            gl_s = sorted((rc for rc in gl if len(rc) <= 8), key=len)[:2]
+            for rdict in gl_s:
+                dst_crec[gt].append(rdict)
+            inj_s = 0
+            for rdict in gl_s:
+                if len(rdict) <= 6:
+                    ops_g: list[tuple[str, int, int, int]] = []
+                    rem_g = dict(rdict)
+                    seen_g = set(seeds_set)
+                    while rem_g:
+                        prog_g = False
+                        for gk, (gop, ga, gb) in list(rem_g.items()):
+                            if ga in seen_g and gb in seen_g:
+                                ops_g.append((gop, ga, gb, gk))
+                                seen_g.add(gk)
+                                del rem_g[gk]
+                                prog_g = True
+                        if not prog_g:
+                            break
+                    if not rem_g and gt in seen_g and ops_g and len(ops_g) <= 6:
+                        dst_smap.setdefault(gt, []).append(ops_g)
+                        inj_s += 1
+                        if inj_s >= 2:
+                            break
 
     t_mode0 = time.monotonic()
     mode_span = max(0.5, t_deadline - t_mode0) if t_deadline is not None else 999.0
-    t_synth_dl = (t_mode0 + mode_span * (0.36 if compact_u else 0.38)) if t_deadline is not None else None
+    t_synth_dl = (t_mode0 + mode_span * (0.38 if compact_u else 0.40)) if t_deadline is not None else None
     tail_reserve = (
-        min(6.2, max(2.2, mode_span * 0.38)) if (t_deadline is not None and mode_span >= 8.0)
-        else (min(3.2, mode_span * 0.32) if t_deadline is not None else 0.0)
+        min(3.4, max(1.6, mode_span * 0.20)) if (t_deadline is not None and mode_span >= 8.0)
+        else (min(2.0, mode_span * 0.20) if t_deadline is not None else 0.0)
     )
 
     def _dl_rem(default_s: float = 999.0, min_s: float = 0.0) -> float:
@@ -4210,33 +5883,75 @@ def _solve_u_mode(
             False: defaultdict(list),
             True: defaultdict(list),
         }
+        collected_ord_by_u: dict[bool, list[dict[int, tuple[str, int, int]]]] = {
+            False: [],
+            True: [],
+        }
+
+        def _record_ord_candidate(cand_raw: dict[int, tuple[str, int, int]], u_flag: bool) -> None:
+            nonlocal low_press_defs, low_press_univ, low_press_key, alt_init_defs, alt_init_univ
+            pruned_act = prune_dag(cand_raw)
+            coll_u = collected_ord_by_u[u_flag]
+            if len(coll_u) < 8 and not any(pruned_act == cd for cd in coll_u):
+                coll_u.append(pruned_act)
+            pk_a, ov_a = _dag_peak_pressure(pruned_act, targets, seeds_set, puzzle.registers)
+            lp_key = (ov_a, pk_a, len(pruned_act))
+            if low_press_key is None or lp_key < low_press_key:
+                low_press_key = lp_key
+                low_press_defs = pruned_act
+                low_press_univ = u_flag
+            prev_u = best_by_u.get(u_flag)
+            if prev_u is None or len(pruned_act) < len(prev_u):
+                if prev_u is not None and (alt_init_defs is None or len(prev_u) < len(alt_init_defs)):
+                    alt_init_defs = prev_u
+                    alt_init_univ = u_flag
+                best_by_u[u_flag] = pruned_act
+            elif pruned_act != prev_u and (alt_init_defs is None or len(pruned_act) < len(alt_init_defs)):
+                alt_init_defs = pruned_act
+                alt_init_univ = u_flag
 
         for allow_u in univ_modes:
             de.set_allow_univ(allow_u)
             crec = cand_recipes_by_u[allow_u]
-            if len(targets) >= 4:
-                de.batch_two_pointer(targets, K=16)
-            s_map = _precompute_smooth_bpe(targets, de)
-            if gpu_seed_recipes:
-                for gt, gl in gpu_seed_recipes.items():
-                    for rdict in gl:
-                        crec[gt].append(rdict)
-                        if len(rdict) <= 18:
-                            ops_g: list[tuple[str, int, int, int]] = []
-                            rem_g = dict(rdict)
-                            seen_g = set(seeds_set)
-                            while rem_g:
-                                prog_g = False
-                                for gk, (gop, ga, gb) in list(rem_g.items()):
-                                    if ga in seen_g and gb in seen_g:
-                                        ops_g.append((gop, ga, gb, gk))
-                                        seen_g.add(gk)
-                                        del rem_g[gk]
-                                        prog_g = True
-                                if not prog_g:
+            if len(targets) >= 3:
+                split_tp_qs: list[int] = list(targets)
+                seen_tp_q: set[int] = set(targets)
+                tp_shifts = tuple(sh for sh in (30, 32, 28, 24) if (1 << sh) in de.powers)
+                for _t_tp in targets:
+                    if len(split_tp_qs) >= 320:
+                        break
+                    for _sh_tp in tp_shifts:
+                        _bp_tp = 1 << _sh_tp
+                        if _t_tp <= _bp_tp:
+                            continue
+                        _q_tp, _r_tp = divmod(_t_tp, _bp_tp)
+                        _q_rnd, _r_rnd = _q_tp, _r_tp
+                        if _r_rnd > _bp_tp // 2 and (_q_rnd + 1) * _bp_tp <= de.vl:
+                            _q_rnd += 1
+                            _r_rnd = _q_rnd * _bp_tp - _t_tp
+                        for _cand_tp in (_q_rnd, _r_rnd, _q_tp):
+                            if (
+                                _cand_tp > 100
+                                and 12 <= _cand_tp.bit_length() <= 38
+                                and _cand_tp not in seen_tp_q
+                                and not de.has(_cand_tp)
+                            ):
+                                seen_tp_q.add(_cand_tp)
+                                split_tp_qs.append(_cand_tp)
+                                if len(split_tp_qs) >= 320:
                                     break
-                            if not rem_g and gt in seen_g and ops_g:
-                                s_map.setdefault(gt, []).append(ops_g)
+                de.batch_two_pointer(split_tp_qs, K=16)
+            s_map = _precompute_smooth_bpe(targets, de)
+            lll_deps_map: dict[int, set[int]] = {}
+            joint_hubs, trunk_recs, trunk_ops = _discover_joint_trunks_and_anchors(
+                targets, de, latent_roots, out_lll_deps=lll_deps_map,
+            )
+            for jt_t, jr_list in trunk_recs.items():
+                crec[jt_t].extend(jr_list)
+            for jt_t, jo_list in trunk_ops.items():
+                s_map.setdefault(jt_t, []).extend(jo_list)
+            base_s_map = {k_sm: list(v_sm) for k_sm, v_sm in s_map.items()}
+            _inject_gpu_seed_recs(gpu_seed_recipes, crec, s_map)
             smooth_by_u[allow_u] = s_map
             mst_order = _target_mst_order(targets, de, steiner_pair_cost=st_pair_cost)
             base_orderings = [
@@ -4245,6 +5960,15 @@ def _solve_u_mode(
                 mst_order,
                 sorted(targets, key=lambda t: (-t.bit_length(), t)),
             ]
+            if lll_deps_map:
+                # Place LLL dependency sources ahead of LLL-derived targets cleanly
+                lll_src_set = {u for ds_u in lll_deps_map.values() for u in ds_u}
+                lll_ord = sorted(
+                    targets,
+                    key=lambda t: (0 if t in lll_src_set else (2 if t in lll_deps_map else 1), t.bit_length(), t),
+                )
+                if lll_ord not in base_orderings:
+                    base_orderings.append(lll_ord)
             gpu_hub_freq: Counter[int] = Counter()
             if gpu_seed_recipes:
                 t_set_loc = set(targets)
@@ -4257,12 +5981,12 @@ def _solve_u_mode(
                                 gpu_hub_freq[gb] += 1
             gpu_shared_hubs = [h for h, cnt in gpu_hub_freq.most_common(4) if cnt >= 2]
             hub_prefix = [
-                h for h in (gpu_shared_hubs[:3] + st_hubs[:3] + bidir_hubs[:3] + (shared_muls[:3] if shared_muls else []))
+                h for h in (joint_hubs[:4] + gpu_shared_hubs[:3] + st_hubs[:3] + bidir_hubs[:3] + (shared_muls[:3] if shared_muls else []))
                 if h not in seeds_set
             ]
             # Deduplicate hub_prefix preserving priority
             seen_hp: set[int] = set()
-            hub_prefix = [h for h in hub_prefix if not (h in seen_hp or seen_hp.add(h))][:6]
+            hub_prefix = [h for h in hub_prefix if not (h in seen_hp or seen_hp.add(h))][:8]
             b_ords = [mst_order, base_orderings[0], base_orderings[1], base_orderings[3]]
             if hub_prefix:
                 b_ords.append(hub_prefix + mst_order)
@@ -4324,10 +6048,21 @@ def _solve_u_mode(
 
             t_ord_start = time.monotonic()
             ord_min_runs = 1 if (compact_u or t_deadline is not None) else 3
-            ord_time_lim = (4.5 if compact_u else 8.0)
+            ord_time_lim = (4.5 if compact_u else 9.0)
             if t_deadline is not None:
-                ord_time_lim = min(ord_time_lim, max(1.2, mode_span * 0.25))
-            collected_ord_defs: list[dict[int, tuple[str, int, int]]] = []
+                ord_time_lim = min(ord_time_lim, max(2.0, mode_span * 0.36))
+            collected_ord_defs = collected_ord_by_u[allow_u]
+            if (
+                warm_init_defs is not None
+                and all(t in warm_init_defs or t in seeds_set for t in targets)
+            ):
+                _record_ord_candidate(warm_init_defs, allow_u)
+                # When warm-started in compact/bounded mode, skip redundant cold rebuilds and focus budget on LNS + ColGen.
+                if compact_u or not allow_u:
+                    if t_deadline is not None and (t_deadline - time.monotonic()) < 6.5:
+                        dedup_ords = []
+                    else:
+                        dedup_ords = dedup_ords[:1]
             for ord_cnt_i, (order, use_heavy, rmode) in enumerate(dedup_ords):
                 if ord_cnt_i >= ord_min_runs and allow_u in best_by_u and (
                     (time.monotonic() - t_ord_start) > ord_time_lim
@@ -4339,21 +6074,31 @@ def _solve_u_mode(
                 active_sorted = sorted(de.seeds)
                 active_set = set(active_sorted)
 
+                aborted_ord = False
                 for ord_i, item in enumerate(order):
+                    if ord_cnt_i >= ord_min_runs and allow_u in best_by_u and (
+                        (time.monotonic() - t_ord_start) > ord_time_lim * 1.35
+                        or _past_synth_dl()
+                        or _past_dl()
+                    ):
+                        aborted_ord = True
+                        break
                     col: Optional[list[dict[int, tuple[str, int, int]]]] = [] if item in targets else None
                     rem_t = [
                         x for x in order[ord_i + 1 :]
                         if x not in active_set and x not in seeds_set
                     ]
+                    _tight_ord_dl = _past_synth_dl() or _past_dl(2.5)
                     added = _synthesize_best_marginal(
                         item,
                         active_defs,
                         active_sorted,
                         de,
                         depth=2,
-                        extra_cands=s_map.get(item),
+                        extra_cands=(base_s_map.get(item) if ord_cnt_i == 0 else s_map.get(item)),
                         recipe_collector=col,
-                        enable_heavy=use_heavy,
+                        enable_heavy=(use_heavy and not _tight_ord_dl),
+                        lns_fast=((ord_cnt_i >= 1) or _tight_ord_dl),
                         rem_targets=rem_t,
                         rank_mode=rmode,
                         puzzle_aff=puzzle_aff,
@@ -4370,25 +6115,8 @@ def _solve_u_mode(
                         active_set.update(added.keys())
                         active_sorted = sorted(active_set)
 
-                if all(t in active_defs or t in seeds_set for t in targets):
-                    pruned_act = prune_dag(active_defs)
-                    if len(collected_ord_defs) < 8 and not any(pruned_act == cd for cd in collected_ord_defs):
-                        collected_ord_defs.append(pruned_act)
-                    pk_a, ov_a = _dag_peak_pressure(pruned_act, targets, seeds_set, puzzle.registers)
-                    lp_key = (ov_a, pk_a, len(pruned_act))
-                    if low_press_key is None or lp_key < low_press_key:
-                        low_press_key = lp_key
-                        low_press_defs = pruned_act
-                        low_press_univ = allow_u
-                    prev_u = best_by_u.get(allow_u)
-                    if prev_u is None or len(pruned_act) < len(prev_u):
-                        if prev_u is not None and (alt_init_defs is None or len(prev_u) < len(alt_init_defs)):
-                            alt_init_defs = prev_u
-                            alt_init_univ = allow_u
-                        best_by_u[allow_u] = pruned_act
-                    elif pruned_act != prev_u and (alt_init_defs is None or len(pruned_act) < len(alt_init_defs)):
-                        alt_init_defs = pruned_act
-                        alt_init_univ = allow_u
+                if (not aborted_ord) and all(t in active_defs or t in seeds_set for t in targets):
+                    _record_ord_candidate(active_defs, allow_u)
 
         if not best_by_u:
             return None
@@ -4450,7 +6178,7 @@ def _solve_u_mode(
                     col_r: list[dict[int, tuple[str, int, int]]] = []
                     new_add = _synthesize_best_marginal(
                         t, keep_other, other_sorted, de, depth=2,
-                        extra_cands=s_m.get(t), recipe_collector=col_r, lns_fast=(sweep_i >= 1),
+                        extra_cands=s_m.get(t), recipe_collector=col_r, lns_fast=(sweep_i >= 1 or t_deadline is not None),
                     )
                     if col_r:
                         _extend_collected(cr_m[t], col_r, limit=5)
@@ -4537,7 +6265,7 @@ def _solve_u_mode(
                     col_p: list[dict[int, tuple[str, int, int]]] = [] if x in targets else None  # type: ignore[assignment]
                     add_x = _synthesize_best_marginal(
                         x, c_defs, c_sorted, de, depth=2, extra_cands=smooth_map.get(x),
-                        recipe_collector=col_p, rank_mode="ext", lns_fast=(ord_i_p > 0),
+                        recipe_collector=col_p, rank_mode="ext", lns_fast=(ord_i_p > 0 or t_deadline is not None),
                     )
                     if col_p:
                         _extend_collected(cand_recipes[x], col_p, limit=4)
@@ -4632,7 +6360,7 @@ def _solve_u_mode(
                         col_b: list[dict[int, tuple[str, int, int]]] = [] if x in cl_set else None  # type: ignore[assignment]
                         add_x = _synthesize_best_marginal(
                             x, c_defs, c_sorted, de, depth=2, extra_cands=smooth_map.get(x),
-                            recipe_collector=col_b, rank_mode="ext", lns_fast=(ord_i_b > 0),
+                            recipe_collector=col_b, rank_mode="ext", lns_fast=(ord_i_b > 0 or t_deadline is not None),
                         )
                         if col_b:
                             _extend_collected(cand_recipes[x], col_b, limit=4)
@@ -4676,7 +6404,8 @@ def _solve_u_mode(
                     and not compact_u
                     and 3 <= len(cl_list) <= 10
                     and (len(cur_defs) - len(cl_keep_vb)) >= 5
-                    and (time.monotonic() - t_blk) < 5.5
+                    and (time.monotonic() - t_blk) < (2.5 if t_deadline is not None else 5.5)
+                    and not _past_synth_dl(0.1)
                     and not _past_dl(0.35)
                 ):
                     try:
@@ -4703,16 +6432,17 @@ def _solve_u_mode(
                     except Exception:
                         pass
 
-                # GPU-Assisted Heavy Block-LNS Cluster Probe (>= 42b targets, active on T4 GPU instances)
+                # GPU-Assisted Heavy Block-LNS Cluster Probe (bounded so Stage F / RangeTree / Superopt are never starved)
                 cl_keep_g = prune_dag(cur_defs, [x for x in targets if x not in cl_set])
                 if (
                     _has_gpu_blk
                     and not compact_u
-                    and gpu_cl_used < 3
+                    and gpu_cl_used < 1
                     and de.vl >= (1 << 40)
                     and (len(cur_defs) - len(cl_keep_g)) >= 8
-                    and (time.monotonic() - t_blk) < 5.5
-                    and not _past_dl(0.4)
+                    and (time.monotonic() - t_mode0) < mode_span * 0.34
+                    and (time.monotonic() - t_blk) < 2.2
+                    and not _past_dl(max(4.5, tail_reserve + 2.5))
                 ):
                     gpu_cl_used += 1
                     try:
@@ -4790,9 +6520,14 @@ def _solve_u_mode(
                         if len(full_st) <= 36:
                             cand_recipes[ti_key].append(full_st)
 
-        # Stage F: Target-pair & GCD algebraic bridge recipes for Beam + Hypergraph MILP
+        # Stage F: Target-pair, 2D-Gauss rational, & GCD algebraic bridge recipes for Beam + Hypergraph MILP
         if not _past_dl(0.45):
             _collect_target_pair_bridges(targets, seeds_set, de, cur_defs, cand_recipes, max_pairs=40)
+            if len(targets) >= 2:
+                find_gauss_bridge_recipes(
+                    puzzle, cur_defs, targets, de, seeds_set, _synthesize_best_marginal,
+                    cand_recipes, puzzle_aff=puzzle_aff, max_pairs=16,
+                )
 
         # Seed Stage D & Stage F beams with cur_defs's incremental topological target cones
         cur_topo_targets: list[int] = []
@@ -4822,6 +6557,13 @@ def _solve_u_mode(
                 if inc_nodes and len(inc_nodes) <= 40:
                     cand_recipes[nxt_c].append({u_k: cur_defs[u_k] for u_k in inc_nodes})
                 cov_c.update(inc_nodes)
+
+        # Ingest any asynchronous Stage 2 GPU discovery edges that arrived mid-pass before Stage D/F
+        if live_gpu_edges is not None:
+            snap_live = list(live_gpu_edges)
+            if len(snap_live) > live_gpu_seen_n[0]:
+                live_gpu_seen_n[0] = len(snap_live)
+                _inject_gpu_seed_recs(_build_gpu_seed_recipes(targets, seeds_set, de.vl, snap_live), cand_recipes, smooth_map)
 
         # Stage D: Deduplicate & diverse GBDT-prioritize (short+ML+low-ext, ML-favored, bridge buckets)
         targets_set_f = set(targets)
@@ -4874,7 +6616,13 @@ def _solve_u_mode(
                 cand_recipes[t_key] = diverse_recs
 
         # Stage F: Multi-route ML Beam + Acyclic Ordering Beam BEFORE Stage C1/C2 hypergraph MILP
-        _mr_bud_rem = _dl_stage(2.0 if len(cur_defs) >= 200 else (1.5 if len(cur_defs) >= 100 else 1.0), reserve_s=tail_reserve)
+        _rt_hold = (
+            min(1.4, max(0.7, mode_span * 0.065))
+            if ((not compact_u) and len(targets) >= 6 and max(targets).bit_length() >= 26 and len(cur_defs) >= 50)
+            else 0.0
+        )
+        _sf_stage_res = tail_reserve + _rt_hold
+        _mr_bud_rem = _dl_stage(2.0 if len(cur_defs) >= 200 else (1.5 if len(cur_defs) >= 100 else 1.0), reserve_s=_sf_stage_res)
         if len(targets) >= 3 and _mr_bud_rem >= 0.25:
             _mr_orders = ([cur_topo_targets] if cur_topo_targets else []) + (
                 beam_orders_by_u.get(best_univ) or [
@@ -4900,7 +6648,7 @@ def _solve_u_mode(
                 _cur_compiled_cache[0] = None
 
         _n_cur = len(cur_defs)
-        _sf_budget = _dl_stage(0.9 if puzzle_aff < 0.15 else (1.4 if _n_cur >= 200 else (1.1 if _n_cur >= 100 else 0.7)), reserve_s=tail_reserve)
+        _sf_budget = _dl_stage(0.9 if puzzle_aff < 0.15 else (1.4 if _n_cur >= 200 else (1.1 if _n_cur >= 100 else 0.7)), reserve_s=_sf_stage_res)
         if len(targets) >= 4 and _sf_budget >= 0.25:
             _sf_beam_w = 10 if _n_cur >= 150 else 8
             _sf_defs = _ordering_beam_synthesis(
@@ -4918,10 +6666,21 @@ def _solve_u_mode(
                 cur_defs = _sf_defs
                 _cur_compiled_cache[0] = None
 
+        # Private-Glue Cross-Cone Hub Refactorizer (runs before VTree/RangeTree/C1 in both modes)
+        _pg_bud = _dl_stage(0.45 if len(cur_defs) >= 120 else 0.25, reserve_s=tail_reserve)
+        if len(targets) >= 4 and len(cur_defs) >= 40 and _pg_bud >= 0.12:
+            _pg_defs = _compress_private_glue_hubs(
+                cur_defs, targets, seeds_set, de, cand_recipes,
+                accept_fn=_accept_lns_dag, time_budget=_pg_bud,
+            )
+            if _pg_defs is not cur_defs and len(_pg_defs) < len(cur_defs):
+                cur_defs = _pg_defs
+                _cur_compiled_cache[0] = None
+
         # Range-Pruned Multi-Target Value-Decision Tree + Cluster VTree BEFORE MILP
-        if not compact_u and 4 <= len(targets) <= 24 and len(cur_defs) <= 210 and _dl_stage(1.0, reserve_s=tail_reserve) >= 0.45:
+        if not compact_u and 4 <= len(targets) <= 36 and len(cur_defs) <= 440 and _dl_stage(1.0, reserve_s=tail_reserve) >= 0.45:
             for _cr in find_cluster_vtree_recipes(
-                puzzle, cur_defs, targets, de, seeds_set, max_clusters=2, beam_w=96
+                puzzle, cur_defs, targets, de, seeds_set, max_clusters=(3 if len(targets) >= 20 else 2), beam_w=96
             ):
                 for _tk in targets:
                     if _tk in _cr:
@@ -4996,11 +6755,11 @@ def _solve_u_mode(
         c2_base_edges = int(de.profile.get("milp_max_edges", 3500))
         c2_base_time = float(de.profile.get("milp_time", 2.0))
         c2_edges = max(c2_base_edges, 5000 if len(cur_defs) >= 200 else (4000 if len(cur_defs) >= 120 else 2400))
-        c2_time = max(c2_base_time, 4.5 if len(cur_defs) >= 200 else (3.0 if len(cur_defs) >= 120 else 1.5))
-        if compact_u or (t_deadline is not None and mode_span <= 24.0):
+        c2_time = max(c2_base_time, 3.8 if len(cur_defs) >= 200 else (2.8 if len(cur_defs) >= 120 else 1.5))
+        if compact_u or (t_deadline is not None and mode_span <= 14.0):
             c2_time = min(c2_time, 1.8)
         pre_c2_defs = None
-        _post_c2_reserve = min(5.4, tail_reserve * 0.72) if t_deadline is not None else 0.0
+        _post_c2_reserve = min(3.6, tail_reserve * 0.65) if t_deadline is not None else 0.0
         c2_run_bud = _dl_stage(c2_time, reserve_s=_post_c2_reserve)
         if c2_run_bud >= 0.40 and not _past_dl(2.2):
             milp_defs = _hypergraph_colgen(
@@ -5012,10 +6771,26 @@ def _solve_u_mode(
                 smooth_map,
                 max_edges=c2_edges,
                 time_limit=c2_run_bud,
+                cpsat_workers=max(1, int(sa_threads)),
             )
             if milp_defs is not None and milp_defs != cur_defs and len(milp_defs) < len(cur_defs) and _accept_lns_dag(milp_defs):
                 pre_c2_defs = cur_defs
                 cur_defs = milp_defs
+
+        div_traces: list[dict[int, tuple[str, int, int]]] = []
+        if out_variants is not None:
+            div_bud = _dl_stage(0.95, reserve_s=(2.2 if t_deadline is not None else 0.0)) if t_deadline is not None else 1.25
+            if div_bud < 0.25 and t_deadline is not None:
+                div_bud = _dl_rem(0.75, 0.25)
+            if div_bud >= 0.15:
+                div_traces = _generate_diverse_trace_portfolio(
+                    puzzle, targets, seeds_set, de, cur_defs, cand_recipes,
+                    smooth_map, cur_topo_targets, n_traces=36, time_budget=div_bud,
+                    sa_threads=sa_threads,
+                )
+                for dt_cand in div_traces:
+                    if len(dt_cand) < len(cur_defs) and _accept_lns_dag(dt_cand):
+                        cur_defs = dt_cand
 
         _e_tail_res = min(1.6, tail_reserve * 0.26) if (t_deadline is not None and so_budget > 0.0 and len(cur_defs) >= 80) else (0.5 if t_deadline is not None else 0.0)
         if t_deadline is not None:
@@ -5029,7 +6804,7 @@ def _solve_u_mode(
         else:
             _comp_bud0 = None
         eff_n_trials = n_trials if (_comp_bud0 is None or _comp_bud0 >= 1.2) else min(24, n_trials)
-        best_prog = remove_dead_ops(puzzle, compile_dag(puzzle, cur_defs, n_trials=eff_n_trials, max_time_s=_comp_bud0))
+        best_prog = remove_dead_ops(puzzle, compile_dag(puzzle, cur_defs, n_trials=eff_n_trials, max_time_s=_comp_bud0, n_threads=sa_threads))
         if len(best_prog) > len(cur_defs) and _dl_stage(0.5, reserve_s=_e_tail_res) >= 0.35:
             tested_dags = [cur_defs]
             alt_checks = 0
@@ -5044,7 +6819,7 @@ def _solve_u_mode(
                 (pre_single_defs, best_univ),
                 (low_press_defs, low_press_univ),
                 (alt_init_defs, alt_init_univ),
-                *[(cd, best_univ) for cd in collected_ord_defs[:4]],
+                *[(cd, best_univ) for cd in collected_ord_by_u.get(best_univ, [])[:4]],
             ):
                 if alt_checks >= (2 if t_deadline is not None else 4) or _dl_stage(0.35, reserve_s=_e_tail_res) < 0.25:
                     break
@@ -5055,10 +6830,10 @@ def _solve_u_mode(
                 tested_dags.append(alt_d)
                 alt_checks += 1
                 try:
-                    alt_fast = remove_dead_ops(puzzle, compile_dag(puzzle, alt_d, n_trials=16, max_time_s=0.30))
+                    alt_fast = remove_dead_ops(puzzle, compile_dag(puzzle, alt_d, n_trials=16, max_time_s=0.30, n_threads=sa_threads))
                     _alt_full_b = _dl_stage(1.2, reserve_s=_e_tail_res) if t_deadline is not None else None
                     alt_prog = (
-                        remove_dead_ops(puzzle, compile_dag(puzzle, alt_d, n_trials=eff_n_trials, max_time_s=_alt_full_b))
+                        remove_dead_ops(puzzle, compile_dag(puzzle, alt_d, n_trials=eff_n_trials, max_time_s=_alt_full_b, n_threads=sa_threads))
                         if (len(alt_fast) <= len(best_prog) + 2 and (_alt_full_b is None or _alt_full_b >= 0.45))
                         else alt_fast
                     )
@@ -5111,7 +6886,7 @@ def _solve_u_mode(
             spill_tgts = sorted(
                 targets,
                 key=lambda x: (-sp_cnt_t.get(x, 0), -er_map.get(x, 0), -x.bit_length()),
-            )[:8]
+            )[:5]
             t_rel = time.monotonic()
             rel_lim = min(float(max_rel_s), _dl_rem(float(max_rel_s), 0.15)) if t_deadline is not None else float(max_rel_s)
             out_p, out_d = prog_in, defs_in
@@ -5126,7 +6901,7 @@ def _solve_u_mode(
                 ranked_rcands = sorted(
                     cand_recipes.get(rt, []),
                     key=lambda rc: (len(rc), -len(rc.keys() & keep_keys)),
-                )[:6]
+                )[:4]
                 for rcand in ranked_rcands:
                     if (time.monotonic() - t_rel) > rel_lim or len(out_p) <= len(out_d) or _past_dl(0.15):
                         break
@@ -5143,10 +6918,10 @@ def _solve_u_mode(
                         continue
                     seen_rel_dags.add(ckey)
                     try:
-                        c_prog = remove_dead_ops(puzzle, compile_dag(puzzle, c_pruned, n_trials=6, max_time_s=0.18))
+                        c_prog = remove_dead_ops(puzzle, compile_dag(puzzle, c_pruned, n_trials=6, max_time_s=0.18, n_threads=sa_threads))
                         if len(c_prog) < len(out_p) and verify_program(puzzle, c_prog).valid:
                             if not _past_dl(0.35):
-                                c_prog2 = remove_dead_ops(puzzle, compile_dag(puzzle, c_pruned, n_trials=24, max_time_s=0.30))
+                                c_prog2 = remove_dead_ops(puzzle, compile_dag(puzzle, c_pruned, n_trials=24, max_time_s=0.30, n_threads=sa_threads))
                                 if len(c_prog2) < len(c_prog) and verify_program(puzzle, c_prog2).valid:
                                     c_prog = c_prog2
                             out_p = c_prog
@@ -5167,7 +6942,7 @@ def _solve_u_mode(
                         if len(f_pruned) < len(out_p) and fkey not in seen_rel_dags:
                             seen_rel_dags.add(fkey)
                             try:
-                                f_prog = remove_dead_ops(puzzle, compile_dag(puzzle, f_pruned, n_trials=12, max_time_s=0.25))
+                                f_prog = remove_dead_ops(puzzle, compile_dag(puzzle, f_pruned, n_trials=12, max_time_s=0.25, n_threads=sa_threads))
                                 if len(f_prog) < len(out_p) and verify_program(puzzle, f_prog).valid:
                                     out_p = f_prog
                                     out_d = f_pruned
@@ -5179,7 +6954,7 @@ def _solve_u_mode(
         if _rel_b0 >= 0.35:
             best_prog, cur_defs = _spilled_relief(best_prog, cur_defs, max_rel_s=_rel_b0)
 
-        _so_bud_rem = _dl_stage(max(so_budget, 5.0 if len(best_prog) >= 250 else (3.5 if len(best_prog) >= 180 else 2.0)), reserve_s=(0.45 if out_progs is not None else 0.0)) if t_deadline is not None else max(so_budget, 5.0 if len(best_prog) >= 250 else (3.5 if len(best_prog) >= 180 else 2.0))
+        _so_bud_rem = _dl_stage(max(so_budget, 5.0 if len(best_prog) >= 250 else (3.5 if len(best_prog) >= 180 else 2.0)), reserve_s=(0.95 if out_progs is not None else 0.0)) if t_deadline is not None else max(so_budget, 5.0 if len(best_prog) >= 250 else (3.5 if len(best_prog) >= 180 else 2.0))
         if so_budget > 0.0 and len(best_prog) >= 80 and _so_bud_rem >= 0.35:
             # Stage E: Adaptive superopt – scale window count and time with puzzle hardness
             prog_len = len(best_prog)
@@ -5211,7 +6986,7 @@ def _solve_u_mode(
         if len(best_prog) > len(cur_defs) and not _past_dl(0.65):
             try:
                 _hi_bud = _dl_rem(1.6, 0.25) if t_deadline is not None else None
-                hi_prog = remove_dead_ops(puzzle, compile_dag(puzzle, cur_defs, n_trials=max(128, n_trials * 2), max_time_s=_hi_bud))
+                hi_prog = remove_dead_ops(puzzle, compile_dag(puzzle, cur_defs, n_trials=max(128, n_trials * 2), max_time_s=_hi_bud, n_threads=sa_threads))
                 if len(hi_prog) < len(best_prog) and verify_program(puzzle, hi_prog).valid:
                     best_prog = hi_prog
                 if len(best_prog) > len(cur_defs) and not _past_dl(0.35):
@@ -5239,7 +7014,8 @@ def _solve_u_mode(
             raw_v = [
                 cur_defs, pre_c2_defs, pre_sw_defs, pre_c1_defs, pre_eg_defs, pre_rt_defs,
                 pre_block_defs, pre_pair_defs, pre_single_defs, low_press_defs, alt_init_defs,
-                *collected_ord_defs,
+                *collected_ord_by_u.get(best_univ, []),
+                *div_traces,
             ]
             max_v_len = len(cur_defs) + 32
             for d_c in raw_v:
@@ -5250,22 +7026,23 @@ def _solve_u_mode(
                     and not any(d_c == ev for ev in out_variants)
                 ):
                     out_variants.append(dict(d_c))
-                    if len(out_variants) >= 12:
+                    if len(out_variants) >= 48:
                         break
         if out_progs is not None and verify_program(puzzle, best_prog).valid:
             out_progs.append(best_prog)
             # Ensure Stage 3 recombiner receives genuine compiled topological diversity from runner-up variants
-            if out_variants and not _past_dl(0.15):
+            if out_variants and not _past_dl(0.05):
                 compiled_sigs = {tuple((ins.op, ins.src1, ins.src2, ins.dst) for ins in p_e) for p_e in out_progs}
                 added_div = 0
+                max_div_p = 6 if len(out_variants) >= 12 else 4
                 for d_alt in out_variants:
-                    if added_div >= 2 or _past_dl(0.12):
+                    if added_div >= max_div_p or _past_dl(0.05):
                         break
                     if d_alt == cur_defs or len(d_alt) > len(cur_defs) + 16:
                         continue
                     try:
                         _div_b = _dl_rem(0.28, 0.10) if t_deadline is not None else 0.30
-                        p_alt = remove_dead_ops(puzzle, compile_dag(puzzle, d_alt, n_trials=12, max_time_s=_div_b))
+                        p_alt = remove_dead_ops(puzzle, compile_dag(puzzle, d_alt, n_trials=12, max_time_s=_div_b, n_threads=sa_threads))
                         sig_a = tuple((ins.op, ins.src1, ins.src2, ins.dst) for ins in p_alt)
                         if sig_a not in compiled_sigs and len(p_alt) <= len(best_prog) + 16 and verify_program(puzzle, p_alt).valid:
                             compiled_sigs.add(sig_a)
@@ -5289,45 +7066,107 @@ def _build_gpu_seed_recipes(
     vl: int,
     gpu_pre_edges: Optional[list[tuple[str, int, int, int]]],
 ) -> Optional[dict[int, list[dict[int, tuple[str, int, int]]]]]:
-    """Extract multiple valid acyclic per-target seed recipes from upstream GPU edges."""
+    """Extract multiple valid acyclic per-target seed recipes from upstream GPU edges in O(|E|) bounded time."""
     if not gpu_pre_edges:
         return None
-    rev_edges: dict[int, list[tuple[str, int, int]]] = {}
+    valid_edges: list[tuple[str, int, int, int]] = []
+    seen_e: set[tuple[str, int, int, int]] = set()
+    by_in: dict[int, list[tuple[str, int, int, int]]] = defaultdict(list)
     for op, a, b, rv in gpu_pre_edges:
-        if rv not in seeds_set and apply_op(op, a, b, vl) == rv:
+        if rv not in seeds_set and 0 < a <= vl and 0 < b <= vl and 0 < rv <= vl:
+            e = (op, a, b, rv)
+            if e not in seen_e and apply_op(op, a, b, vl) == rv:
+                seen_e.add(e)
+                valid_edges.append(e)
+                by_in[a].append(e)
+                if b != a:
+                    by_in[b].append(e)
+    if not valid_edges:
+        return None
+
+    # Forward BFS reachability & minimum topological depth from seeds_set (prunes cycles & unreachable subgraphs cleanly)
+    depth_s: dict[int, int] = {s: 0 for s in seeds_set}
+    q_nodes: list[int] = list(seeds_set)
+    in_q: set[int] = set(seeds_set)
+    qi_idx = 0
+    while qi_idx < len(q_nodes):
+        u = q_nodes[qi_idx]
+        qi_idx += 1
+        in_q.discard(u)
+        du = depth_s[u]
+        if du >= 22:
+            continue
+        for _, ea, eb, erv in by_in.get(u, ()):
+            da = depth_s.get(ea)
+            if da is None:
+                continue
+            db = depth_s.get(eb)
+            if db is None:
+                continue
+            nd = (da if da >= db else db) + 1
+            if nd <= 22 and nd < depth_s.get(erv, 99):
+                depth_s[erv] = nd
+                if erv not in in_q:
+                    in_q.add(erv)
+                    q_nodes.append(erv)
+
+    rev_edges: dict[int, list[tuple[str, int, int]]] = {}
+    for op, a, b, rv in valid_edges:
+        if rv in depth_s and a in depth_s and b in depth_s:
             lst = rev_edges.setdefault(rv, [])
             cand = (op, a, b)
-            if cand not in lst and len(lst) < 12:
+            if len(lst) < 12:
                 lst.append(cand)
     if not rev_edges:
         return None
 
+    for rv, lst in rev_edges.items():
+        dr = depth_s[rv]
+        lst.sort(key=lambda e: (0 if (depth_s[e[1]] < dr and depth_s[e[2]] < dr) else 1, max(depth_s[e[1]], depth_s[e[2]]), depth_s[e[1]] + depth_s[e[2]]))
+
     def _trace_recipe(root_val: int, root_def: tuple[str, int, int]) -> Optional[dict[int, tuple[str, int, int]]]:
         sub: dict[int, tuple[str, int, int]] = {}
         visiting: set[int] = set()
+        dead: set[tuple[int, int]] = set()
+        calls = [0]
 
-        def _fill(u: int, forced: Optional[tuple[str, int, int]] = None) -> bool:
+        def _fill(u: int, rem_cap: int, forced: Optional[tuple[str, int, int]] = None) -> bool:
             if u in seeds_set or u in sub:
                 return True
-            if u in visiting or u not in rev_edges or len(sub) >= 24:
+            if rem_cap <= 0 or u in visiting or u not in rev_edges or len(sub) >= 22:
                 return False
+            if forced is None and (u, rem_cap) in dead:
+                return False
+            calls[0] += 1
+            if calls[0] > 1536:
+                return False
+            du = depth_s[u]
             cands = [forced] if forced is not None else rev_edges[u]
             visiting.add(u)
             for op_u, ua, ub in cands:
-                snap = dict(sub)
-                if _fill(ua) and _fill(ub) and len(sub) < 24:
+                if calls[0] > 1536:
+                    break
+                if forced is None and max(depth_s[ua], depth_s[ub]) >= du:
+                    continue
+                if depth_s[ua] > rem_cap - 1 or depth_s[ub] > rem_cap - 1:
+                    continue
+                added_before = list(sub.keys())
+                if _fill(ua, rem_cap - 1) and _fill(ub, rem_cap - 1) and len(sub) < 22:
                     sub[u] = (op_u, ua, ub)
                     visiting.remove(u)
                     return True
-                sub.clear()
-                sub.update(snap)
+                for k_rm in list(sub.keys()):
+                    if k_rm not in added_before:
+                        del sub[k_rm]
             visiting.remove(u)
+            if forced is None:
+                dead.add((u, rem_cap))
             return False
 
-        if not _fill(root_val, root_def) or root_val not in sub:
+        if not _fill(root_val, 22, root_def) or root_val not in sub:
             return None
         ok_s = all((va in seeds_set or va in sub) and (vb in seeds_set or vb in sub) for _, (_, va, vb) in sub.items())
-        if ok_s and len(sub) <= 24 and _can_merge_acyclic({}, sub, seeds_set):
+        if ok_s and len(sub) <= 22 and _can_merge_acyclic({}, sub, seeds_set):
             return sub
         return None
 
@@ -5344,7 +7183,7 @@ def _build_gpu_seed_recipes(
                 if sig not in seen_sigs:
                     seen_sigs.add(sig)
                     recs_t.append(sub)
-                    if len(recs_t) >= 4:
+                    if len(recs_t) >= 3:
                         break
         if recs_t:
             out[t] = recs_t
@@ -5362,6 +7201,7 @@ def solve(
     sa_threads: int = 1,
     skip_internal_gpu: bool = False,
     max_time_s: Optional[float] = None,
+    warm_init_prog: Optional[list[Instruction]] = None,
 ) -> list[Instruction]:
     """
     Solve `puzzle` using the 6-engine shared-DAG synthesizer, Rip-and-Reroute +
@@ -5391,7 +7231,14 @@ def solve(
             pad_s = min(5.0, de_dt * 0.85) if float(max_time_s) >= 6.0 else 0.0
             t_solve_dl = t_enter + float(max_time_s) + pad_s
             rem_synth = max(1.0, t_solve_dl - time.monotonic())
-            t_dl_mode0 = (time.monotonic() + max(1.8, rem_synth * 0.62)) if rem_synth > 3.5 else t_solve_dl
+            if has_univ:
+                mode0_share = (
+                    0.80 if (max_time_s is not None and float(max_time_s) >= 60.0 and (len(targets) >= 18 or de.vl >= (1 << 48)))
+                    else (0.86 if (len(targets) >= 18 or de.vl >= (1 << 48)) else 0.72)
+                )
+            else:
+                mode0_share = 0.78 if (len(targets) >= 18 or de.vl >= (1 << 48)) else 0.70
+            t_dl_mode0 = (time.monotonic() + max(1.8, rem_synth * mode0_share)) if rem_synth > 3.5 else t_solve_dl
         else:
             t_solve_dl = None
             t_dl_mode0 = None
@@ -5400,23 +7247,37 @@ def solve(
         shared_muls = de.discover_shared_muls(targets, K=8)
         steiner_bridges = de.discover_steiner_bridges(targets, max_diff=65536, K=24)
         puzzle_aff = compute_puzzle_affinity(targets)
-        gpu_seed_recipes = _build_gpu_seed_recipes(targets, seeds_set, de.vl, gpu_pre_edges)
+        snap_gpu0 = list(gpu_pre_edges) if gpu_pre_edges else []
+        seen_gpu_n = len(snap_gpu0)
+        gpu_seed_recipes = _build_gpu_seed_recipes(targets, seeds_set, de.vl, snap_gpu0)
+
+        ext_warm_defs: Optional[dict[int, tuple[str, int, int]]] = None
+        if warm_init_prog is not None:
+            try:
+                from src.sa_engine import extract_program_defs
+                ext_warm_defs = extract_program_defs(puzzle, warm_init_prog) or None
+            except Exception:
+                ext_warm_defs = None
+        ext_warm_compact = bool(ext_warm_defs is not None and max_time_s is not None and float(max_time_s) < 6.0)
 
         u_false_variants: list[dict[int, tuple[str, int, int]]] = []
         u_false_progs: list[list[Instruction]] = []
         best_prog = _solve_u_mode(
-            puzzle, de, allow_u=False, compact_u=False,
+            puzzle, de, allow_u=False, compact_u=ext_warm_compact,
             targets=targets, seeds_set=seeds_set,
             latent_roots=latent_roots, bidir_hubs=bidir_hubs,
             shared_muls=shared_muls,
             steiner_bridges=steiner_bridges, puzzle_aff=puzzle_aff,
             _superopt_s=_superopt_s,
             gpu_seed_recipes=gpu_seed_recipes,
+            live_gpu_edges=gpu_pre_edges,
+            initial_gpu_edge_count=seen_gpu_n,
             out_variants=u_false_variants,
             out_progs=u_false_progs,
             sa_threads=sa_threads,
             skip_internal_gpu=skip_internal_gpu,
             t_deadline=(t_dl_mode0 if has_univ else t_solve_dl),
+            warm_init_defs=ext_warm_defs,
         )
         win_univ = False
 
@@ -5424,7 +7285,7 @@ def solve(
         u_prog = None
         u_true_variants: list[dict[int, tuple[str, int, int]]] = []
         u_true_progs: list[list[Instruction]] = []
-        if has_univ and (t_solve_dl is None or time.monotonic() + (4.2 if (max_time_s is not None and float(max_time_s) >= 8.0) else 1.2) < t_solve_dl) and (
+        if has_univ and (t_solve_dl is None or time.monotonic() + (2.0 if (max_time_s is not None and float(max_time_s) >= 8.0) else 0.9) < t_solve_dl) and (
             best_prog is None
             or (len(best_prog) / max(1, len(targets))) >= 3.75
             or puzzle_aff >= 0.15
@@ -5434,13 +7295,35 @@ def solve(
             use_compact_u = (
                 best_prog is not None
                 and _superopt_s is None
-                and (
-                    (len(best_prog) / max(1, len(targets))) < 9.5
-                    or bool(gpu_seed_recipes)
-                    or (puzzle.seeds and max(puzzle.seeds) > 34)
-                    or (t_solve_dl is not None)
-                )
+                and (t_solve_dl is not None and (t_solve_dl - time.monotonic()) < 9.5)
             )
+            snap_gpu1 = list(gpu_pre_edges) if gpu_pre_edges else []
+            if len(snap_gpu1) > seen_gpu_n:
+                seen_gpu_n = len(snap_gpu1)
+                fresh_recs = _build_gpu_seed_recipes(targets, seeds_set, de.vl, snap_gpu1)
+                if fresh_recs:
+                    gpu_seed_recipes = fresh_recs
+            u_seed_recipes = dict(gpu_seed_recipes) if gpu_seed_recipes else {}
+            fp_defs: Optional[dict[int, tuple[str, int, int]]] = None
+            if first_prog is not None:
+                from src.sa_engine import extract_program_defs
+                fp_defs = extract_program_defs(puzzle, first_prog)
+                if fp_defs:
+                    for t_fp in targets:
+                        if t_fp in fp_defs:
+                            sub_fp: dict[int, tuple[str, int, int]] = {}
+                            stk_fp = [t_fp]
+                            while stk_fp and len(sub_fp) <= 18:
+                                u_f = stk_fp.pop()
+                                if u_f in seeds_set or u_f in sub_fp or u_f not in fp_defs:
+                                    continue
+                                e_f = fp_defs[u_f]
+                                sub_fp[u_f] = e_f
+                                stk_fp.append(e_f[1])
+                                stk_fp.append(e_f[2])
+                            if not stk_fp and t_fp in sub_fp:
+                                u_seed_recipes.setdefault(t_fp, []).append(sub_fp)
+            merge_reserve = 1.6 if (t_solve_dl is not None and max_time_s is not None and float(max_time_s) >= 8.0 and len(targets) >= 3) else 0.0
             u_prog = _solve_u_mode(
                 puzzle, de, allow_u=True, compact_u=use_compact_u,
                 targets=targets, seeds_set=seeds_set,
@@ -5448,16 +7331,50 @@ def solve(
                 shared_muls=shared_muls,
                 steiner_bridges=steiner_bridges, puzzle_aff=puzzle_aff,
                 _superopt_s=_superopt_s,
-                gpu_seed_recipes=gpu_seed_recipes,
+                gpu_seed_recipes=u_seed_recipes or None,
+                live_gpu_edges=gpu_pre_edges,
+                initial_gpu_edge_count=seen_gpu_n,
                 out_variants=u_true_variants,
                 out_progs=u_true_progs,
                 sa_threads=sa_threads,
                 skip_internal_gpu=skip_internal_gpu,
-                t_deadline=t_solve_dl,
+                t_deadline=((t_solve_dl - merge_reserve) if (t_solve_dl is not None and (t_solve_dl - time.monotonic()) > merge_reserve + 2.5) else t_solve_dl),
+                warm_init_defs=fp_defs,
             )
             if u_prog is not None and (best_prog is None or len(u_prog) < len(best_prog)):
                 best_prog = u_prog
                 win_univ = True
+            if (
+                len(targets) >= 3
+                and u_false_progs
+                and u_true_progs
+                and best_prog is not None
+                and (t_solve_dl is None or (t_solve_dl - time.monotonic()) >= 0.60)
+            ):
+                try:
+                    from src.recombiner import recombine_variants
+                    rec_m_bud = 1.5 if t_solve_dl is None else min(1.8, max(0.55, (t_solve_dl - time.monotonic()) * 0.85))
+                    pool_m = sorted(
+                        [p for p in (u_false_progs + u_true_progs) if p and verify_program(puzzle, p).valid],
+                        key=len,
+                    )[:12]
+                    defs_m = sorted((u_false_variants + u_true_variants), key=len)[:12]
+                    merged_u = recombine_variants(
+                        puzzle, pool_m, extra_defs=defs_m or None,
+                        extra_recipes=(list(gpu_pre_edges) if gpu_pre_edges else None),
+                        cpsat_workers=max(1, int(sa_threads)), time_limit=rec_m_bud, compile_trials=96,
+                    )
+                    if merged_u is not None and len(merged_u) < len(best_prog) and verify_program(puzzle, merged_u).valid:
+                        best_prog = merged_u
+                        # Check whether winning merged DAG uses values exclusively from Universal U
+                        de.set_allow_univ(False)
+                        from src.sa_engine import extract_program_defs
+                        m_defs_chk = extract_program_defs(puzzle, merged_u) or {}
+                        fp_defs_chk = (extract_program_defs(puzzle, first_prog) or {}) if first_prog is not None else {}
+                        if any((not de.has(k)) and (k not in fp_defs_chk) for k in m_defs_chk):
+                            win_univ = True
+                except Exception as exc_um:
+                    diag_warn("dag_u_merge", f"{puzzle.id} U/local recombine failed", exc_um)
 
         if best_prog is None:
             diag_warn("dag_synth_fallback", f"{puzzle.id} Stage 2 modes exhausted without valid DAG; using binary_shared fallback")
@@ -5517,7 +7434,7 @@ def solve(
                 if pk_p not in seen_prog_keys:
                     seen_prog_keys.add(pk_p)
                     uniq_alt_progs.append(p_cand)
-                    if len(uniq_alt_progs) >= 8:
+                    if len(uniq_alt_progs) >= 16:
                         break
             _diag_out["alt_progs"] = uniq_alt_progs
 
@@ -5525,8 +7442,329 @@ def solve(
             for d_cand in sorted(u_false_variants + u_true_variants, key=len):
                 if not any(d_cand == ed for ed in uniq_alt_defs):
                     uniq_alt_defs.append(d_cand)
-                    if len(uniq_alt_defs) >= 16:
+                    if len(uniq_alt_defs) >= 64:
                         break
             _diag_out["alt_defs"] = uniq_alt_defs
 
+        if warm_init_prog is not None and verify_program(puzzle, warm_init_prog).valid and (best_prog is None or len(warm_init_prog) < len(best_prog)):
+            best_prog = list(warm_init_prog)
+
         return best_prog
+
+
+def solve_multiplicative_rational_trunks(
+    puzzle: Puzzle,
+    *,
+    ram_gb: str | float = "auto",
+    sa_threads: int = 1,
+    time_budget_s: float = 3.5,
+    audit: Optional[object] = None,
+    extra_recipes: Optional[list[tuple[str, int, int, int]]] = None,
+    out_diag: Optional[dict] = None,
+) -> Optional[list[Instruction]]:
+    """
+    Dedicated Rational-Trunk, Pre-Multiplication Compression & Depth-4 Cone Specialist (`MUL-RT`)
+    for `multiplicative`, `mixed`, and `shared` puzzles:
+      1. Fast local `DictEngine` + multi-target CF / bilinear latent root discovery (`rel_err < 0.5%`).
+      2. Pre-multiplied `(k * (p'*t +- d) +- r)` + target-anchored trunk `H = (t_a -+ d_a)/q_a` + LLL mining.
+      3. C++17 `Mitm2Context` offset/bridge consolidation + global OR-Tools CP-SAT acyclic cover.
+      4. Depth-4 joint cone & cluster LNS (`mitm2_lns_optimize`) + `recombine_variants` + Slack-SA.
+    """
+    from src.verifier import verify_program
+    from src.postpass import remove_dead_ops, postprocess
+    from src.solvers import binary_shared
+    from src.solvers.algebraic_peel import (
+        _emit_def_closure,
+        build_seed_constant_bank,
+        peel_smooth_and_shifted_targets,
+        recursive_preadd_fold,
+        strip_seed_divisors_peel,
+        synthesize_vals_with_u,
+    )
+    from src.recombiner import _solve_recombine_cpsat, prune_edges_ancestor_safe, recombine_variants
+    from src.sa_engine import extract_program_defs
+    from src.mitm2_engine import Mitm2Context, mitm2_lns_optimize
+
+    t0 = time.monotonic()
+    vl = int(puzzle.value_limit)
+    seeds_set = {s for s in puzzle.seeds if 0 < s <= vl}
+    targets = sorted(set(puzzle.targets) - seeds_set)
+    if not targets:
+        return []
+    if vl < 40 or len(targets) < 3:
+        return None
+
+    eff_thr = max(1, int(sa_threads))
+    de = DictEngine(
+        puzzle, ram_gb=ram_gb, max_nodes=800_000, per_bucket=16_000,
+    )
+    best_prog: Optional[list[Instruction]] = None
+    crec: dict[int, list[dict[int, tuple[str, int, int]]]] = defaultdict(list)
+
+    try:
+        de.set_allow_univ(de.univ_ctx is not None)
+        pool_edges: list[tuple[str, int, int, int]] = []
+        edge_freq: Counter[tuple[str, int, int, int]] = Counter()
+
+        def _add_edge_rt(op: str, a: int, b: int, rv: int, w: int = 1) -> None:
+            if rv not in seeds_set and apply_op(op, a, b, vl) == rv:
+                ed = (op, min(a, b) if op in ("+", "*") else a, max(a, b) if op in ("+", "*") else b, rv)
+                pool_edges.append(ed)
+                edge_freq[ed] += w
+
+        def _add_ed_dict(dmap: dict[int, tuple[str, int, int]], w: int = 1) -> None:
+            for rv, (op, a, b) in dmap.items():
+                _add_edge_rt(op, a, b, rv, w=w)
+
+        # Stage 0 (`SEED-DIV-PEEL`): strip S_{<=3}(seeds) exact/shifted divisors lazily (no unused bank flood!)
+        c_cost, c_defs, _ = build_seed_constant_bank(seeds_set, vl)
+        virt_qs, _, used_divs = strip_seed_divisors_peel(
+            targets, seeds_set, vl, c_cost, c_defs, _add_edge_rt, de=de,
+        )
+        for dv in used_divs:
+            _emit_def_closure(dv, c_defs, seeds_set, vl, _add_edge_rt, w=3)
+        # Keep pairwise loops focused on targets + top 20 smallest stripped quotients (<0.1s!)
+        virt_top = sorted(virt_qs, key=lambda q: (q.bit_length(), q))[:20]
+        ext_targets = sorted(set(targets) | set(virt_top))
+
+        latent_roots = _discover_latent_roots(ext_targets, vl)
+        if audit is not None and getattr(audit, "latent_hubs", None):
+            seen_lr = set(latent_roots)
+            for lh in getattr(audit, "latent_hubs", ()):
+                if lh not in seen_lr and 16 <= lh <= vl // 2:
+                    seen_lr.add(lh)
+                    latent_roots.append(lh)
+
+        eff_bud = min(float(time_budget_s), 3.8)
+        # Keep early fast-exit under ~0.85s on non-multiplicative 55b+ puzzles (0255/0183)
+        p1_dl = t0 + min(0.75 if vl >= (1 << 54) else 1.45, max(0.45, eff_bud * 0.28))
+        s_map = _precompute_smooth_bpe(ext_targets, de, deadline=min(p1_dl, t0 + min(0.28 if vl >= (1 << 54) else 0.50, eff_bud * 0.14)))
+        joint_hubs, trunk_recs, trunk_ops = _discover_joint_trunks_and_anchors(
+            ext_targets, de, latent_roots, deadline=p1_dl,
+        )
+        for jt, rl in trunk_recs.items():
+            crec[jt].extend(rl)
+        if time.monotonic() < p1_dl:
+            _collect_target_pair_bridges(
+                ext_targets, seeds_set, de, {}, crec, max_pairs=64, deadline=p1_dl, max_synth_calls=32,
+            )
+
+        # Build fast small-base + trunk Mitm2Context for small perturbation & bridge synthesis
+        small_basis = list(seeds_set) + [v for v in de.D_sorted[:48] if 1 <= v <= 1024] + [
+            h for h in (used_divs[:8] + joint_hubs[:8] + latent_roots[:8]) if 1 < h <= vl
+        ]
+        small_basis = sorted(set(small_basis) | {v for v, c in c_cost.items() if c <= 2 and v <= 512})[:96]
+
+        if audit is not None and getattr(audit, "latent_edges", None):
+            for op, a, b, rv in getattr(audit, "latent_edges", ()):
+                if rv not in seeds_set and apply_op(op, a, b, vl) == rv:
+                    ed = (op, min(a, b) if op in ("+", "*") else a, max(a, b) if op in ("+", "*") else b, rv)
+                    pool_edges.append(ed)
+                    edge_freq[ed] += 2
+        if extra_recipes:
+            for op, a, b, rv in extra_recipes[:4000]:
+                if rv not in seeds_set and apply_op(op, a, b, vl) == rv:
+                    ed = (op, min(a, b) if op in ("+", "*") else a, max(a, b) if op in ("+", "*") else b, rv)
+                    pool_edges.append(ed)
+                    edge_freq[ed] += 2
+
+        for t in ext_targets:
+            for op_seq in s_map.get(t, ())[:4]:
+                for op, a, b, rv in op_seq:
+                    _add_edge_rt(op, a, b, rv, w=1)
+            for op_seq in trunk_ops.get(t, ())[:6]:
+                for op, a, b, rv in op_seq:
+                    _add_edge_rt(op, a, b, rv, w=2)
+            for rdict in crec.get(t, ())[:24]:
+                _add_ed_dict(rdict, w=3)
+
+        # Early exit check for non-multiplicative 55b+ puzzles (s_map hits random 60b integers; count trunk/bridge links only!)
+        trunk_links = sum(1 for t in targets if crec.get(t) or trunk_ops.get(t))
+        multi_cycl_hits = sum(
+            1 for d in set(used_divs)
+            if d >= 64 and sum(1 for t in targets if (t % d) == 0) >= 3
+        )
+        if vl >= (1 << 54) and trunk_links <= 3 and multi_cycl_hits == 0:
+            if out_diag is not None:
+                out_diag.clear()
+                out_diag.update({
+                    "latent_roots": len(latent_roots),
+                    "joint_hubs": len(joint_hubs),
+                    "edges_pooled": 0,
+                    "pathway_edges": [],
+                    "best_len": -1,
+                    "dt_s": time.monotonic() - t0,
+                })
+            return None
+
+        # MUL-RT v2 Stage 2-4:
+        #   1. Recursive multi-level pre-add folding across affine links (M = m_1 * m_2)
+        #   2. U-backed 1-hop MitM2 synthesis for extracted 22-36b trunk roots & quotients
+        #   3. C++17 Montgomery smooth-shift <= 26b U-chunk peeling on stragglers
+        #   4. CPU-local Mitm2Context + fast greedy _solve_u_mode fallback
+        p2_dl = t0 + eff_bud * 0.48
+        with Mitm2Context(small_basis, vl, max_nodes=350_000) as mc_rt:
+            roots_u = sorted(
+                set(latent_roots + joint_hubs + virt_top + [v for v in ext_targets if v <= (1 << 36)])
+            )[:64]
+            synthesize_vals_with_u(
+                roots_u, de, mc_rt, small_basis, seeds_set, vl, _add_edge_rt,
+                defs_cache=c_defs, max_beam_steps=7, deadline=min(p2_dl, t0 + eff_bud * 0.40),
+                mc_steps=4, max_mc_calls=18,
+            )
+
+            # Recursive nested folding across close multiplicative pairs (including `M <= 100k`, top-2 per anchor)
+            anchor_nodes = sorted(set(ext_targets) | set(latent_roots) | set(joint_hubs))[:96]
+            for b_val in anchor_nodes:
+                if time.monotonic() >= p2_dl:
+                    break
+                if b_val < 100:
+                    continue
+                fold_cands: list[tuple[float, int, int, int]] = []
+                for a_val in anchor_nodes:
+                    if a_val >= b_val or a_val < 16:
+                        continue
+                    m_est = (b_val + (a_val >> 1)) // a_val
+                    if m_est < 2 or m_est > 100_000:
+                        continue
+                    res = b_val - m_est * a_val
+                    lim_r = max(65536 * m_est, b_val // 500) if m_est <= 4096 else (b_val // 2000)
+                    if abs(res) <= lim_r:
+                        sc_f = m_est.bit_length() + (0 if res == 0 else abs(res).bit_length())
+                        fold_cands.append((float(sc_f), a_val, m_est, res))
+                fold_cands.sort(key=lambda it: it[0])
+                for _, a_val, m_est, res in fold_cands[:3]:
+                    if time.monotonic() >= p2_dl:
+                        break
+                    recursive_preadd_fold(
+                        a_val, m_est, res, b_val, vl, c_cost, c_defs, _add_edge_rt,
+                        de=de, mc=mc_rt, max_depth=3,
+                    )
+
+            rem_sm = max(0.0, min(eff_bud * 0.52 - (time.monotonic() - t0), 0.55))
+            if rem_sm >= 0.12:
+                peel_smooth_and_shifted_targets(
+                    targets, de, mc_rt, c_cost, c_defs, small_basis, seeds_set, vl, _add_edge_rt,
+                    time_budget_s=rem_sm,
+                )
+
+            for t in targets:
+                if (time.monotonic() - t0) >= eff_bud * 0.55:
+                    break
+                if t > (1 << 30):
+                    continue
+                st_m = mc_rt.solve_target(t, max_steps=5, allow_anchor=False)
+                if st_m:
+                    for op, a, b, rv in st_m:
+                        _add_edge_rt(op, a, b, rv, w=1)
+
+        # Add greedy DAG synthesis baseline + binary safety fallback so every target is reachable
+        rem_fd = max(0.45, min(1.5, eff_bud * 0.66 - (time.monotonic() - t0)))
+        fast_dag = _solve_u_mode(
+            puzzle, de, allow_u=(de.univ_ctx is not None), compact_u=True,
+            targets=targets, seeds_set=seeds_set, latent_roots=latent_roots,
+            bidir_hubs=de.discover_bidir_hubs(targets, K=8),
+            shared_muls=de.discover_shared_muls(targets, K=12),
+            steiner_bridges=[], puzzle_aff=0.8,
+            sa_threads=eff_thr, skip_internal_gpu=True,
+            t_deadline=(time.monotonic() + rem_fd),
+        )
+        var_progs: list[list[Instruction]] = []
+        if fast_dag is not None and verify_program(puzzle, fast_dag).valid:
+            best_prog = fast_dag
+            var_progs.append(fast_dag)
+            d_fd = extract_program_defs(puzzle, fast_dag)
+            if d_fd:
+                _add_ed_dict(d_fd, w=1)
+        try:
+            bin_p = binary_shared.solve(puzzle)
+            if bin_p is not None and verify_program(puzzle, bin_p).valid:
+                var_progs.append(bin_p)
+                if best_prog is None or len(bin_p) < len(best_prog):
+                    best_prog = bin_p
+        except Exception:
+            pass
+
+        # Prune edge pool preserving transitive ancestors cleanly (`<= 1,500` edges) and run CP-SAT (< 0.5s!)
+        prio_rt = set(targets) | set(latent_roots) | set(joint_hubs) | set(virt_top)
+        dedup_edges = prune_edges_ancestor_safe(
+            targets, seeds_set, pool_edges,
+            edge_freq=edge_freq,
+            priority_vals=prio_rt,
+            base_defs=(extract_program_defs(puzzle, best_prog) if (best_prog and len(best_prog) <= len(targets) * 14) else None),
+            max_edges=1500,
+            vl=vl,
+        )
+        cur_best_len = len(best_prog) if best_prog is not None else 10**9
+        rem_cp = max(0.35, min(0.95, eff_bud - (time.monotonic() - t0)))
+        cp_defs = _solve_recombine_cpsat(
+            targets, seeds_set, dedup_edges, cur_best_len,
+            base_defs=(extract_program_defs(puzzle, best_prog) if (best_prog and len(best_prog) <= len(targets) * 14) else None),
+            num_workers=eff_thr,
+            time_limit=rem_cp,
+            max_cand_edges=1500,
+        )
+        if cp_defs and all(t in cp_defs or t in seeds_set for t in targets):
+            try:
+                p_cp = remove_dead_ops(
+                    puzzle, compile_dag(puzzle, cp_defs, n_trials=128, n_threads=eff_thr)
+                )
+                if p_cp and verify_program(puzzle, p_cp).valid:
+                    var_progs.append(p_cp)
+                    if best_prog is None or len(p_cp) < len(best_prog):
+                        best_prog = p_cp
+            except Exception:
+                pass
+
+        # Recombine variants (runs upgraded rational bridges + span-guarding + CP-SAT)
+        rem_rec = eff_bud - (time.monotonic() - t0)
+        if var_progs and rem_rec >= 0.45:
+            try:
+                p_rec = recombine_variants(
+                    puzzle,
+                    var_progs,
+                    extra_recipes=dedup_edges[:1800],
+                    cpsat_workers=eff_thr,
+                    time_limit=min(0.9, rem_rec * 0.55),
+                    compile_trials=112,
+                )
+                if p_rec and verify_program(puzzle, p_rec).valid and (best_prog is None or len(p_rec) < len(best_prog)):
+                    best_prog = p_rec
+            except Exception:
+                pass
+
+        # C++ Depth-4/5 Cone & Cluster LNS + Slack-SA polish
+        rem_lns = eff_bud - (time.monotonic() - t0)
+        if best_prog is not None and rem_lns >= 0.30:
+            try:
+                p_lns = mitm2_lns_optimize(
+                    puzzle, best_prog, max_nodes=450_000, max_hubs=10, time_budget=min(0.65, rem_lns * 0.65),
+                )
+                if p_lns and verify_program(puzzle, p_lns).valid and len(p_lns) < len(best_prog):
+                    best_prog = p_lns
+            except Exception:
+                pass
+        rem_sa = eff_bud - (time.monotonic() - t0)
+        if best_prog is not None and rem_sa >= 0.20:
+            try:
+                p_sa = postprocess(
+                    puzzle, best_prog, run_annealing=True, annealing_budget=min(0.45, rem_sa), sa_threads=eff_thr,
+                )
+                if p_sa and verify_program(puzzle, p_sa).valid and len(p_sa) < len(best_prog):
+                    best_prog = p_sa
+            except Exception:
+                pass
+
+        if out_diag is not None:
+            out_diag.clear()
+            out_diag.update({
+                "latent_roots": len(latent_roots),
+                "joint_hubs": len(joint_hubs),
+                "edges_pooled": len(dedup_edges),
+                "pathway_edges": dedup_edges,
+                "best_len": len(best_prog) if best_prog is not None else -1,
+                "dt_s": time.monotonic() - t0,
+            })
+        return best_prog
+    finally:
+        de.close()

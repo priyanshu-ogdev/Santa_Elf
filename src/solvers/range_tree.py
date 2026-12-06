@@ -225,6 +225,47 @@ def discover_range_pivots(
             if len(grp) >= 2 and 256 < pref <= vl and pref.bit_length() <= 38:
                 cand_targets[pref] += 5 * len(grp) + pref.bit_length() // 3
                 cand_helped[pref].update(grp)
+        # Adjacent sorted shifted prefixes `(t >> shift)` capture near-prefix clusters even when exact collisions == 0
+        if shift >= 28 and len(buckets) >= 2:
+            sorted_prefs = sorted(buckets.items(), key=lambda kv: kv[0])
+            for idx_p in range(len(sorted_prefs) - 1):
+                pa, grp_a = sorted_prefs[idx_p]
+                pb, grp_b = sorted_prefs[idx_p + 1]
+                diff_p = pb - pa
+                if 1024 <= pa <= vl and pa.bit_length() <= 36 and 0 < diff_p.bit_length() <= pb.bit_length() - 7:
+                    sv_p = pb.bit_length() - diff_p.bit_length()
+                    cand_targets[pa] += sv_p + 3
+                    cand_helped[pa].update(grp_a)
+                    cand_helped[pa].update(grp_b)
+
+    # Harvest repeated 14..36b two-pointer factors cached across rem targets and split halves
+    tp_cache = getattr(de, "_tp_cache", None)
+    if tp_cache:
+        has_u_rt = getattr(de, "univ_ctx", None) is not None
+        tp_f_cnt: Counter[int] = Counter()
+        tp_f_help: dict[int, set[int]] = defaultdict(set)
+        for t in rem:
+            q_checks = [t]
+            for sh_q in (28, 30, 32):
+                if t.bit_length() > sh_q + 8:
+                    bp_q = 1 << sh_q
+                    qv, rv = divmod(t, bp_q)
+                    if rv > bp_q // 2 and (qv + 1) * bp_q <= vl:
+                        qv += 1
+                        rv = qv * bp_q - t
+                    q_checks.extend((qv, rv))
+            seen_f_t: set[int] = set()
+            for qx in q_checks:
+                for hit_tp in (tp_cache.get((qx, has_u_rt, True)) or tp_cache.get((qx, False, True)) or ())[:4]:
+                    for fv in (hit_tp[0], hit_tp[1]):
+                        if 14 <= fv.bit_length() <= 36 and fv not in seeds_set and fv not in seen_f_t:
+                            seen_f_t.add(fv)
+                            tp_f_cnt[fv] += 1
+                            tp_f_help[fv].add(t)
+        for fv, cnt_f in tp_f_cnt.most_common(24):
+            if cnt_f >= 2:
+                cand_targets[fv] += cnt_f * 4 + fv.bit_length() // 4
+                cand_helped[fv].update(tp_f_help[fv])
 
     # 3. Evaluate mid-band anchors (`10..36` bits, or exact GCDs/small targets) by true bit compression
     anchor_pool: list[int] = [v for v, _ in cand_targets.most_common(36) if v >= 1024]
@@ -363,8 +404,51 @@ def find_gauss_bridge_recipes(
     for sv, ta, tb, c1, c2, r_val, sgn in raw_edges:
         if len(results) >= max_pairs or seen_tb[tb] >= 2:
             continue
+        cur_a = ta if c1 == 1 else c1 * ta
+        mid_v = cur_a + r_val if sgn == "+" else cur_a - r_val
+        if mid_v <= 0 or mid_v > vl or (r_val == 0 and c1 == 1 and c2 == 1):
+            continue
+
+        # Build compact incremental bridge delta rooted at {ta} | seeds_set (so <=24-node LNS & pre-beam never drop it)
+        inc_work: dict[int, tuple[str, int, int]] = {}
+        ok_inc = True
+        for need in (c1, c2, r_val):
+            if need <= 0 or need in inc_work or need in seeds_set:
+                continue
+            if need == 1:
+                add_inc = synth_fn(
+                    1, inc_work, sorted(set(inc_work.keys()) | seeds_set),
+                    de, depth=0, enable_heavy=False, _in_bypass=True,
+                )
+            else:
+                add_inc = synth_fn(
+                    need, inc_work, sorted(set(inc_work.keys()) | seeds_set), de,
+                    depth=(1 if need.bit_length() <= 28 else 0),
+                    enable_heavy=False, _in_bypass=True, puzzle_aff=puzzle_aff,
+                )
+            if add_inc is None:
+                ok_inc = False
+                break
+            inc_work.update(add_inc)
+        inc_cone: Optional[dict[int, tuple[str, int, int]]] = None
+        if ok_inc:
+            inc_full = dict(inc_work)
+            if c1 > 1 and cur_a not in inc_full and cur_a not in seeds_set:
+                inc_full[cur_a] = ("*", c1, ta)
+            if r_val > 0 and mid_v not in seeds_set and (c2 == 1 or mid_v not in inc_full):
+                inc_full[mid_v] = (sgn, cur_a, r_val)
+            if c2 > 1 and tb not in seeds_set:
+                inc_full[tb] = ("/", mid_v, c2)
+            ext_ic = _extract_cone(tb, inc_full, seeds_set | {ta})
+            if ext_ic and ta not in ext_ic and len(ext_ic) <= 24 and _is_acyclic(ext_ic, seeds_set | {ta}):
+                inc_cone = ext_ic
+                cand_recipes.setdefault(tb, []).insert(0, inc_cone)
+
         cone_ta = _extract_cone(ta, pool_base, seeds_set)
         if cone_ta is None or tb in cone_ta:
+            if inc_cone is not None:
+                seen_tb[tb] += 1
+                results.append((ta, tb, inc_cone, sv))
             continue
         work = dict(cone_ta)
         # Ensure ta's cone is present, then build c1, c2, r_val cleanly
@@ -391,16 +475,13 @@ def find_gauss_bridge_recipes(
                 break
             work.update(add_n)
         if not ok:
+            if inc_cone is not None:
+                seen_tb[tb] += 1
+                results.append((ta, tb, inc_cone, sv))
             continue
 
-        cur_a = ta if c1 == 1 else c1 * ta
         if c1 > 1 and cur_a not in work and cur_a not in seeds_set:
             work[cur_a] = ("*", c1, ta)
-        mid_v = cur_a + r_val if sgn == "+" else cur_a - r_val
-        if mid_v <= 0 or mid_v > vl:
-            continue
-        if r_val == 0 and c1 == 1 and c2 == 1:
-            continue
         if r_val > 0 and mid_v not in seeds_set:
             if c2 == 1 or mid_v not in work:
                 work[mid_v] = (sgn, cur_a, r_val)
@@ -409,7 +490,8 @@ def find_gauss_bridge_recipes(
 
         cone = _extract_cone(tb, work, seeds_set)
         if cone and _is_acyclic(cone, seeds_set):
-            cand_recipes.setdefault(tb, []).append(cone)
+            if inc_cone is None or len(cone) <= 28:
+                cand_recipes.setdefault(tb, []).append(cone)
             seen_tb[tb] += 1
             results.append((ta, tb, cone, sv))
     return results
@@ -882,6 +964,72 @@ def macro_range_decision_tree(
     ):
         _add_valid_cone(tc_l, cone_l, max_extra=2)
 
+    # Phase 1b: Shifted-30b Gauss bridges across upper halves of >=48b targets
+    if len(req_targets) >= 6 and max(req_targets).bit_length() >= 48 and (1 << 30) in getattr(de, "powers", ()):
+        bp30 = 1 << 30
+        q_pairs: list[tuple[int, int, int, str]] = []
+        for t_s in req_targets:
+            if t_s.bit_length() >= 48:
+                qt, rt = divmod(t_s, bp30)
+                if rt > bp30 // 2 and (qt + 1) * bp30 <= puzzle.value_limit:
+                    q_pairs.append((qt + 1, t_s, (qt + 1) * bp30 - t_s, "-"))
+                else:
+                    q_pairs.append((qt, t_s, rt, "+"))
+        q_pairs.sort()
+        g_added_sh = 0
+        for ia in range(len(q_pairs)):
+            if g_added_sh >= 8 or (time.monotonic() - t_start) > time_budget * 0.25:
+                break
+            qa, ta_s, _, _ = q_pairs[ia]
+            if qa < 4096:
+                continue
+            for ib in range(ia + 1, min(len(q_pairs), ia + 10)):
+                qb, tb_s, low_b, sgn_b = q_pairs[ib]
+                for r_g, c1_g, c2_g in _gauss_2d_reduce(qa, qb, max_coef=16):
+                    if c1_g * qa + r_g == c2_g * qb:
+                        sg_q = "+"
+                    elif c1_g * qa >= r_g and c1_g * qa - r_g == c2_g * qb:
+                        sg_q = "-"
+                    else:
+                        continue
+                    sv_q = qb.bit_length() - (r_g.bit_length() if r_g > 0 else 0) - (c1_g.bit_length() + c2_g.bit_length())
+                    if sv_q < 9 or c1_g * qa > puzzle.value_limit:
+                        continue
+                    work_sh = synth_fn(qa, {}, sorted(seeds_set), de, depth=1, enable_heavy=False, puzzle_aff=puzzle_aff)
+                    if not work_sh or len(work_sh) > 12:
+                        continue
+                    ok_sh = True
+                    for nd_s in (c1_g, c2_g, r_g, low_b, bp30):
+                        if nd_s > 0 and nd_s not in work_sh and nd_s not in seeds_set:
+                            add_s = synth_fn(nd_s, work_sh, sorted(set(work_sh) | seeds_set), de, depth=1, enable_heavy=False, puzzle_aff=puzzle_aff)
+                            if not add_s:
+                                ok_sh = False
+                                break
+                            work_sh.update(add_s)
+                    if not ok_sh:
+                        continue
+                    prod_a = qa if c1_g == 1 else c1_g * qa
+                    if c1_g > 1 and prod_a not in work_sh and prod_a not in seeds_set:
+                        work_sh[prod_a] = ("*", c1_g, qa)
+                    mid_q = prod_a + r_g if sg_q == "+" else prod_a - r_g
+                    if r_g > 0 and mid_q not in work_sh and mid_q not in seeds_set:
+                        work_sh[mid_q] = (sg_q, prod_a, r_g)
+                    if c2_g > 1 and qb not in work_sh and qb not in seeds_set:
+                        work_sh[qb] = ("/", mid_q, c2_g)
+                    shifted_qb = qb * bp30
+                    if shifted_qb <= puzzle.value_limit and shifted_qb not in work_sh and shifted_qb not in seeds_set:
+                        work_sh[shifted_qb] = ("*", qb, bp30)
+                    if low_b == 0:
+                        if tb_s not in work_sh:
+                            work_sh[tb_s] = ("*", qb, bp30)
+                    elif tb_s not in work_sh:
+                        work_sh[tb_s] = (sgn_b, shifted_qb, low_b)
+                    cone_sh = _extract_cone(tb_s, work_sh, seeds_set)
+                    if cone_sh and len(cone_sh) <= 26 and _is_acyclic(cone_sh, seeds_set):
+                        _add_valid_cone(tb_s, cone_sh, max_extra=3)
+                        g_added_sh += 1
+                        break
+
     for _pass in range(2):
         if (time.monotonic() - t_start) > time_budget * 0.42:
             break
@@ -929,7 +1077,7 @@ def macro_range_decision_tree(
             h_val, {}, sorted(seeds_set), de, depth=2, enable_heavy=True,
             rem_targets=req_targets, puzzle_aff=puzzle_aff,
         )
-        if not add_h or len(add_h) > 10:
+        if not add_h or len(add_h) > (12 if len(helped) >= 4 else 10):
             continue
         rem_after = [t for t in req_targets if t not in add_h]
         seed_states.append((dict(add_h), rem_after))

@@ -43,7 +43,10 @@ SOURCE_FILES = [
     (None,              "src/setwalk_engine.py"),
     (None,              "src/mitm2_engine.py"),
     (None,              "src/egraph_engine.py"),
+    (None,              "src/solvers/algebraic_peel.py"),
     ("dag_synthesizer", "src/solvers/dag_synthesizer.py"),
+    (None,              "src/solvers/shared_bilinear.py"),
+    (None,              "src/solvers/mixed_hybrid.py"),
     (None,              "src/recombiner.py"),
     (None,              "src/orchestrator.py"),
 ]

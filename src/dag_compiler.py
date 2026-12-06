@@ -18,6 +18,7 @@ from __future__ import annotations
 import random
 import time
 from collections import defaultdict
+from typing import Optional
 from src.utils import Puzzle, Instruction
 
 # ---------------------------------------------------------------------------
@@ -25,7 +26,7 @@ from src.utils import Puzzle, Instruction
 # subgraph definitions `(node, (op, a, b))` and stores `(best_trials, best_prog)`.
 # ---------------------------------------------------------------------------
 _COMPILE_CACHE: dict[tuple, tuple[int, list[Instruction]]] = {}
-_COMPILE_CACHE_MAX = 128
+_COMPILE_CACHE_MAX = 512
 
 
 def _extract_needed_subgraph(
@@ -516,6 +517,225 @@ def _community_target_order(
     return order
 
 
+def _compute_live_curve(
+    defs: dict[int, tuple[str, int, int]],
+    sched: list[int],
+    n_regs: int,
+    n_seeds: int,
+) -> tuple[int, int, int, int, dict[int, int], list[tuple[int, int]]]:
+    """
+    Compute exact single-pass topological register pressure curve for `sched`.
+    Returns `(ov_sum, ov_steps, peak_val, peak_i, last_use_s, ov_points)` where `ov_points`
+    lists `(step_pk, idx)` for steps exceeding `n_regs`.
+    """
+    pos_in_s = {v: i for i, v in enumerate(sched)}
+    last_use_s: dict[int, int] = {}
+    for idx, v in enumerate(sched):
+        _, a, b = defs[v]
+        if a in pos_in_s:
+            last_use_s[a] = idx
+        if b in pos_in_s:
+            last_use_s[b] = idx
+
+    cur_live = n_seeds
+    peak_i = 0
+    peak_val = cur_live
+    ov_sum = 0
+    ov_steps = 0
+    ov_points: list[tuple[int, int]] = []
+    for idx, v in enumerate(sched):
+        _, a, b = defs[v]
+        dead = (1 if a in pos_in_s and last_use_s.get(a, -1) <= idx else 0) + (
+            1 if b in pos_in_s and b != a and last_use_s.get(b, -1) <= idx else 0
+        )
+        step_pk = cur_live + (0 if dead > 0 else 1)
+        if step_pk > peak_val:
+            peak_val = step_pk
+            peak_i = idx
+        if step_pk > n_regs:
+            ov_steps += 1
+            ov_sum += step_pk - n_regs
+            ov_points.append((step_pk, idx))
+        cur_live = cur_live + (1 if v in last_use_s else 0) - dead
+    return ov_sum, ov_steps, peak_val, peak_i, last_use_s, ov_points
+
+
+def _find_disjoint_spill_peaks(
+    defs: dict[int, tuple[str, int, int]],
+    sched: list[int],
+    n_regs: int,
+    n_seeds: int,
+    *,
+    min_sep: int = 18,
+    max_peaks: int = 3,
+) -> list[int]:
+    """Return up to `max_peaks` highest register-overflow step indices separated by >= `min_sep`."""
+    _, _, _, _, _, ov_points = _compute_live_curve(defs, sched, n_regs, n_seeds)
+    if not ov_points:
+        return []
+    ov_points.sort(key=lambda it: (-it[0], it[1]))
+    chosen: list[int] = []
+    for _, idx in ov_points:
+        if all(abs(idx - p0) >= min_sep for p0 in chosen):
+            chosen.append(idx)
+            if len(chosen) >= max_peaks:
+                break
+    return chosen
+
+
+def _cpsat_spill_window_schedule(
+    needed: set[int],
+    defs: dict[int, tuple[str, int, int]],
+    sched: list[int],
+    n_regs: int,
+    n_seeds: int,
+    *,
+    win_len: int = 32,
+    time_limit_s: float = 0.25,
+    cpsat_workers: int = 1,
+    target_peak: Optional[int] = None,
+) -> Optional[list[int]]:
+    """
+    Bounded OR-Tools CP-SAT topological rescheduler on the highest-spill contiguous
+    sub-window `[w_lo, w_hi)` of `sched`, directly minimizing live-register excess above `n_regs`.
+    """
+    n = len(sched)
+    if n < 8:
+        return None
+    try:
+        from ortools.sat.python import cp_model  # type: ignore
+    except ImportError:
+        return None
+
+    _, _, peak_val, peak_i_auto, last_use_s, _ = _compute_live_curve(defs, sched, n_regs, n_seeds)
+    if peak_val <= n_regs:
+        return None
+    peak_i = peak_i_auto if target_peak is None else max(0, min(n - 1, int(target_peak)))
+
+    eff_w = min(win_len, n)
+    w_lo = max(0, min(n - eff_w, peak_i - eff_w // 2))
+    w_hi = w_lo + eff_w
+    win_nodes = sched[w_lo:w_hi]
+    win_set = set(win_nodes)
+    w_idx = {v: i for i, v in enumerate(win_nodes)}
+    W = len(win_nodes)
+
+    # Identify live-in values produced in prefix that are still consumed in win or suffix
+    live_in_nodes: list[int] = []
+    live_in_last: list[int] = []
+    # Count how many already-live values stay alive through the entire window into suffix
+    pinned_through_cnt = 0
+    for u in sched[:w_lo]:
+        lu_u = last_use_s.get(u, -1)
+        if lu_u >= w_hi:
+            pinned_through_cnt += 1
+        elif lu_u >= w_lo:
+            cons = [w_idx[c] for c in win_nodes if defs[c][1] == u or defs[c][2] == u]
+            if cons:
+                live_in_nodes.append(u)
+                live_in_last.append(max(cons))
+
+    # Consumers inside window and suffix for each window node
+    w_parents: list[list[int]] = [[] for _ in range(W)]
+    w_children: list[list[int]] = [[] for _ in range(W)]
+    w_out_to_suffix = [False] * W
+    for i, v in enumerate(win_nodes):
+        _, a, b = defs[v]
+        if a in w_idx:
+            pa = w_idx[a]
+            w_parents[i].append(pa)
+            w_children[pa].append(i)
+        if b in w_idx and b != a:
+            pb = w_idx[b]
+            w_parents[i].append(pb)
+            w_children[pb].append(i)
+        if last_use_s.get(v, -1) >= w_hi:
+            w_out_to_suffix[i] = True
+
+    cap_live = max(2, n_regs - n_seeds - pinned_through_cnt)
+
+    m = cp_model.CpModel()
+    x = [[m.new_bool_var(f"x_{i}_{t}") for t in range(W)] for i in range(W)]
+    for i in range(W):
+        m.add_exactly_one(x[i])
+        m.add_hint(x[i][i], 1)
+        for t in range(W):
+            if t != i:
+                m.add_hint(x[i][t], 0)
+    for t in range(W):
+        m.add_exactly_one([x[i][t] for i in range(W)])
+
+    # done[i][t] == 1 iff node i is scheduled at step <= t
+    done = [[m.new_bool_var(f"d_{i}_{t}") for t in range(W)] for i in range(W)]
+    for i in range(W):
+        m.add(done[i][0] == x[i][0])
+        for t in range(1, W):
+            m.add(done[i][t] == done[i][t - 1] + x[i][t])
+
+    # DAG precedence inside window
+    for i in range(W):
+        for p in w_parents[i]:
+            for t in range(W):
+                if t == 0:
+                    m.add(x[i][0] == 0)
+                else:
+                    m.add(x[i][t] <= done[p][t - 1])
+
+    # Track live window nodes after step t
+    live_terms: list[list] = [[] for _ in range(W)]
+    for i in range(W):
+        if w_out_to_suffix[i]:
+            for t in range(W):
+                live_terms[t].append(done[i][t])
+        elif w_children[i]:
+            for t in range(W):
+                # Live after step t if produced <= t and some child is not yet done <= t
+                lv_t = m.new_bool_var(f"lv_{i}_{t}")
+                any_pend = m.new_bool_var(f"ap_{i}_{t}")
+                for c in w_children[i]:
+                    m.add(any_pend >= 1 - done[c][t])
+                m.add(lv_t >= done[i][t] + any_pend - 1)
+                m.add(lv_t <= done[i][t])
+                m.add(lv_t <= any_pend)
+                live_terms[t].append(lv_t)
+
+    # Track live-in prefix nodes consumed only inside window
+    for li_idx in range(len(live_in_nodes)):
+        u = live_in_nodes[li_idx]
+        u_cons = [w_idx[c] for c in win_nodes if defs[c][1] == u or defs[c][2] == u]
+        for t in range(W):
+            li_t = m.new_bool_var(f"lin_{li_idx}_{t}")
+            for c in u_cons:
+                m.add(li_t >= 1 - done[c][t])
+            live_terms[t].append(li_t)
+
+    excess_vars = []
+    for t in range(W):
+        ex_t = m.new_int_var(0, W + len(live_in_nodes), f"ex_{t}")
+        m.add(ex_t >= sum(live_terms[t]) - cap_live)
+        excess_vars.append(ex_t)
+    m.minimize(sum(excess_vars))
+
+    sv = cp_model.CpSolver()
+    sv.parameters.max_time_in_seconds = time_limit_s
+    sv.parameters.num_search_workers = max(1, min(16, int(cpsat_workers)))
+    st = sv.solve(m)
+    if st not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        return None
+
+    new_win = [-1] * W
+    for t in range(W):
+        for i in range(W):
+            if sv.boolean_value(x[i][t]):
+                new_win[t] = win_nodes[i]
+                break
+        if new_win[t] == -1:
+            return None
+    if new_win == win_nodes:
+        return None
+    return sched[:w_lo] + new_win + sched[w_hi:]
+
+
 def _allocate_schedule(
     puzzle: Puzzle,
     schedule: list[int],
@@ -523,6 +743,8 @@ def _allocate_schedule(
     *,
     soft_remat: bool = False,
     free_dead_seeds: bool = False,
+    rem_weight: Optional[float] = None,
+    pinned_seeds: Optional[frozenset[int]] = None,
 ) -> list[Instruction]:
     """
     Allocate `schedule` onto `puzzle.registers` registers cleanly.
@@ -573,13 +795,26 @@ def _allocate_schedule(
     instructions: list[Instruction] = []
 
     # Precompute node expiration indices once per schedule pass to avoid per-node lookups.
+    _empty_fs: frozenset[int] = frozenset()
+    _pin_s = pinned_seeds if pinned_seeds is not None else _empty_fs
     death_step: dict[int, int] = {
-        lv: (last_use.get(lv, -1) if (lv in seeds and free_dead_seeds) else (seed_last_needed.get(lv, -1) if lv in seeds else last_use.get(lv, -1)))
+        lv: (
+            (seed_last_needed.get(lv, -1) if (not free_dead_seeds or lv in _pin_s) else last_use.get(lv, -1))
+            if lv in seeds else last_use.get(lv, -1)
+        )
         for lv in defs
     }
     for lv in seeds:
-        death_step[lv] = last_use.get(lv, -1) if free_dead_seeds else seed_last_needed.get(lv, -1)
+        death_step[lv] = last_use.get(lv, -1) if (free_dead_seeds and lv not in _pin_s) else seed_last_needed.get(lv, -1)
     death_get = death_step.get
+    live_seeds: set[int] = set(seeds)
+
+    def _free_reg_val(lv: int) -> int:
+        r_f = val_to_reg.pop(lv)
+        del reg_to_val[r_f]
+        if lv in seeds:
+            live_seeds.discard(lv)
+        return r_f
 
     def is_dead(lv: int, step_idx: int, protect: set[int]) -> bool:
         if lv in protect:
@@ -593,18 +828,17 @@ def _allocate_schedule(
         ]
         if dead_lvs:
             for lv in dead_lvs:
-                r = val_to_reg.pop(lv)
-                del reg_to_val[r]
-                free_regs.append(r)
+                free_regs.append(_free_reg_val(lv))
         if free_regs:
             return free_regs.pop()
 
         # Must evict one live rematerializable value; sort by optimistic upper bound first.
+        eff_rw = float(rem_weight) if rem_weight is not None else (0.15 if soft_remat else 1.0)
         cands: list[tuple[float, int, float, int]] = []
         for lv in val_to_reg:
-            if lv in protect:
+            if lv in protect or lv in seeds:
                 continue
-            if lv in seeds and seed_last_needed.get(lv, -1) >= step_idx:
+            if free_dead_seeds and not seed_deps.get(lv, _empty_fs).issubset(live_seeds):
                 continue
             up = use_positions.get(lv)
             if up:
@@ -616,7 +850,7 @@ def _allocate_schedule(
             else:
                 rem_uses = 1
                 nxt = 10**9
-            rem_factor = (1.0 + 0.15 * (rem_uses - 1)) if soft_remat else float(rem_uses)
+            rem_factor = float(rem_uses) if eff_rw >= 0.999 else (1.0 + eff_rw * float(rem_uses - 1))
             upper_sc = (nxt - step_idx) / rem_factor
             cands.append((upper_sc, nxt, rem_factor, lv))
 
@@ -665,9 +899,12 @@ def _allocate_schedule(
 
         if best_lv is None:
             raise RuntimeError("Register allocator exhausted: all 48 registers live & non-rematerializable")
-        r = val_to_reg.pop(best_lv)
-        del reg_to_val[r]
-        return r
+        if free_dead_seeds:
+            lv_death = last_use.get(best_lv, -1)
+            for s_dep in seed_deps.get(best_lv, _empty_fs):
+                if lv_death > death_step.get(s_dep, -1):
+                    death_step[s_dep] = lv_death
+        return _free_reg_val(best_lv)
 
     def ensure_live(v: int, step_idx: int, protect: set[int]) -> int:
         if v in val_to_reg:
@@ -682,17 +919,18 @@ def _allocate_schedule(
         dst = None
         if a != v and is_dead(a, step_idx, protect | {b}):
             dst = ra
-            del val_to_reg[a]
-            del reg_to_val[ra]
+            _free_reg_val(a)
         elif b != v and is_dead(b, step_idx, protect | {a}):
             dst = rb
-            del val_to_reg[b]
-            del reg_to_val[rb]
+            _free_reg_val(b)
         else:
             dst = alloc_reg(step_idx, protect | {a, b})
         instructions.append(Instruction(op=op, src1=ra, src2=rb, dst=dst))
         if dst in reg_to_val and reg_to_val[dst] != v:
-            del val_to_reg[reg_to_val[dst]]
+            ov = reg_to_val[dst]
+            del val_to_reg[ov]
+            if ov in seeds:
+                live_seeds.discard(ov)
         val_to_reg[v] = dst
         reg_to_val[dst] = v
         return dst
@@ -701,9 +939,7 @@ def _allocate_schedule(
         op, a, b = defs[v]
         for lv in list(val_to_reg.keys()):
             if is_dead(lv, idx, {a, b}):
-                r = val_to_reg.pop(lv)
-                del reg_to_val[r]
-                free_regs.append(r)
+                free_regs.append(_free_reg_val(lv))
 
         ensure_live(a, idx, {b})
         ensure_live(b, idx, {a})
@@ -712,17 +948,20 @@ def _allocate_schedule(
 
         # In-place overwrite if operand dies at this exact step (and isn't needed for seed deps)
         dst = None
-        if a != v and (a not in seeds or free_dead_seeds or seed_last_needed.get(a, -1) <= idx) and last_use.get(a, -1) <= idx:
+        if a != v and (death_get(a, -1) <= idx if a in seeds else last_use.get(a, -1) <= idx):
             dst = ra
-            del val_to_reg[a]
-            del reg_to_val[ra]
-        elif b != v and (b not in seeds or free_dead_seeds or seed_last_needed.get(b, -1) <= idx) and last_use.get(b, -1) <= idx:
+            _free_reg_val(a)
+        elif b != v and (death_get(b, -1) <= idx if b in seeds else last_use.get(b, -1) <= idx):
             dst = rb
-            del val_to_reg[b]
-            del reg_to_val[rb]
+            _free_reg_val(b)
         else:
             dst = alloc_reg(idx, {a, b})
 
+        if dst in reg_to_val and reg_to_val[dst] != v:
+            ov = reg_to_val[dst]
+            del val_to_reg[ov]
+            if ov in seeds:
+                live_seeds.discard(ov)
         val_to_reg[v] = dst
         reg_to_val[dst] = v
         instructions.append(Instruction(op=op, src1=ra, src2=rb, dst=dst))
@@ -1108,6 +1347,7 @@ def compile_dag(
     *,
     n_trials: int = 48,
     max_time_s: float | None = None,
+    n_threads: int | None = None,
 ) -> list[Instruction]:
     """
     Compile an acyclic value DAG `defs` covering all `puzzle.targets` into
@@ -1115,9 +1355,20 @@ def compile_dag(
     Sethi-Ullman / Subtree-Affinity ordering, min-live Kahn scheduling, and
     local permutation hill-climbing within optional `max_time_s`.
     """
+    import os
     t_comp0 = time.monotonic()
     comp_dl = (t_comp0 + float(max_time_s)) if max_time_s is not None else None
     fast_screen = (int(n_trials) <= 24)
+    if n_threads is not None:
+        eff_nt = max(1, min(16, int(n_threads)))
+    else:
+        _env_w = os.environ.get("SANTA_WORKER_THREADS")
+        if _env_w and _env_w.isdigit():
+            eff_nt = max(1, min(16, int(_env_w)))
+        elif os.environ.get("OMP_NUM_THREADS") == "1":
+            eff_nt = 1
+        else:
+            eff_nt = max(1, min(16, os.cpu_count() or 1))
 
     seeds = set(puzzle.seeds)
     targets = sorted(set(puzzle.targets) - seeds)
@@ -1189,6 +1440,13 @@ def compile_dag(
         seen_scheds.add(key)
         try:
             prog = _allocate_schedule(puzzle, sched, defs, soft_remat=False)
+            if len(prog) > optimal_len and seeds:
+                try:
+                    prog_fd = _allocate_schedule(puzzle, sched, defs, soft_remat=False, free_dead_seeds=True)
+                    if len(prog_fd) < len(prog):
+                        prog = prog_fd
+                except RuntimeError:
+                    pass
             if best_prog is None or len(prog) < len(best_prog):
                 best_prog = prog
                 best_sched = sched
@@ -1202,6 +1460,15 @@ def compile_dag(
             pass
         return False
 
+    _cpp_sa_fn = None
+    if len(needed) >= 12 and puzzle.registers <= 64 and len(seeds) <= 64 and n_trials > 0:
+        try:
+            from src.sa_engine import get_sa_clib, sa_optimize_topo_schedule
+            if get_sa_clib() is not None:
+                _cpp_sa_fn = sa_optimize_topo_schedule
+        except Exception:
+            _cpp_sa_fn = None
+
     def try_order(
         order: list[int], flip_tie: bool = False, metric: dict[int, int] | None = None
     ) -> bool:
@@ -1209,26 +1476,33 @@ def compile_dag(
         sched = _schedule_dfs(order, seeds, defs, m, lighter_first_on_tie=flip_tie)
         return try_schedule(sched, order, m)
 
-    def _past_comp_dl() -> bool:
-        return comp_dl is not None and best_prog is not None and time.monotonic() >= comp_dl
+    def _past_comp_dl(min_rem_s: float = 0.0) -> bool:
+        return comp_dl is not None and best_prog is not None and (time.monotonic() + min_rem_s) >= comp_dl
 
+    dfs_cands: list[tuple[tuple[int, int, int], list[int], list[int], dict[int, int]]] = []
+    seen_dfs_sig: set[tuple[int, ...]] = set()
+    n_seeds_base = len(seeds)
     for order in target_orders:
+        for m_eval in ((ershov,) if fast_screen else (ershov, height)):
+            for flip_tie in (False, True):
+                sc_d = _schedule_dfs(order, seeds, defs, m_eval, lighter_first_on_tie=flip_tie)
+                sig_d = tuple(sc_d)
+                if sig_d in seen_dfs_sig:
+                    continue
+                seen_dfs_sig.add(sig_d)
+                ov_sum, ov_steps, pk_val, _, _, _ = _compute_live_curve(defs, sc_d, puzzle.registers, n_seeds_base)
+                dfs_cands.append(((ov_sum, ov_steps, pk_val), sc_d, order, m_eval))
+    dfs_cands.sort(key=lambda it: it[0])
+
+    max_py_dfs = (4 if fast_screen else 6) if (_cpp_sa_fn is not None and len(dfs_cands) > 6) else len(dfs_cands)
+    for _, sc_d, ord_d, met_d in dfs_cands[:max_py_dfs]:
         if _past_comp_dl():
             break
-        for m_eval in ((ershov,) if fast_screen else (ershov, height)):
-            if _past_comp_dl():
-                break
-            try_order(order, flip_tie=False, metric=m_eval)
-            if best_prog is not None and len(best_prog) == optimal_len:
-                break
-            if _past_comp_dl():
-                break
-            try_order(order, flip_tie=True, metric=m_eval)
-            if best_prog is not None and len(best_prog) == optimal_len:
-                break
+        try_schedule(sc_d, ord_d, met_d)
         if best_prog is not None and len(best_prog) == optimal_len:
             break
 
+    beam_sched_cache: dict[bool, list[list[int]]] = {}
     if (best_prog is None or len(best_prog) > optimal_len) and not _past_comp_dl():
         try_schedule(_schedule_min_live(needed, defs, height))
     if (best_prog is None or len(best_prog) > optimal_len) and (not fast_screen or best_prog is None) and not _past_comp_dl():
@@ -1238,9 +1512,11 @@ def compile_dag(
         for pf in (False, True):
             if _past_comp_dl():
                 break
-            for b_sched in _schedule_min_live_beam(
+            b_list = _schedule_min_live_beam(
                 needed, defs, height, ershov, seeds, puzzle.registers, beam_w=bw_live, pressure_first=pf
-            )[:n_keep_b]:
+            )
+            beam_sched_cache[pf] = b_list
+            for b_sched in b_list[:n_keep_b]:
                 if _past_comp_dl():
                     break
                 try_schedule(b_sched)
@@ -1249,7 +1525,7 @@ def compile_dag(
             if best_prog is not None and len(best_prog) == optimal_len:
                 break
 
-    if best_prog is not None and len(best_prog) > optimal_len and best_sched is not None and not _past_comp_dl():
+    if _cpp_sa_fn is None and best_prog is not None and len(best_prog) > optimal_len and best_sched is not None and not _past_comp_dl():
         for _sr_init, _fd_init in ((True, False), (False, True), (True, True)):
             if not _fd_init or seeds:
                 try:
@@ -1259,9 +1535,62 @@ def compile_dag(
                 except RuntimeError:
                     pass
 
-    # Fast flat-array liveness Simulated Annealing pre-search + exact-allocator hill-climbing
+    # Primary C++17 OpenMP exact-allocator topological SA (replaces slow Python SA + hill climb when available)
+    if (
+        _cpp_sa_fn is not None
+        and best_prog is not None
+        and len(best_prog) > optimal_len
+        and (not fast_screen or n_trials >= 6 or (len(best_prog) - optimal_len) >= 2)
+        and not _past_comp_dl()
+    ):
+        try:
+            sa_inits: list[list[int]] = []
+            seen_sa_t: set[tuple[int, ...]] = set()
+            cand_in = []
+            if best_sched is not None:
+                cand_in.append(best_sched)
+            cand_in.extend(reversed(top_scheds[-6:]))
+            cand_in.extend(it[1] for it in dfs_cands[:10])
+            for sc_in in cand_in:
+                tk = tuple(sc_in)
+                if len(sc_in) == len(needed) and tk not in seen_sa_t:
+                    seen_sa_t.add(tk)
+                    sa_inits.append(sc_in)
+            for pf_sa in (True, False):
+                if len(sa_inits) >= (5 if fast_screen else 10):
+                    break
+                b_cached = beam_sched_cache.get(pf_sa)
+                if b_cached is None:
+                    b_cached = _schedule_min_live_beam(
+                        needed, defs, height, ershov, seeds, puzzle.registers,
+                        beam_w=(10 if fast_screen else 16), pressure_first=pf_sa,
+                    )
+                for sc_ml in b_cached[:2]:
+                    tk = tuple(sc_ml)
+                    if len(sc_ml) == len(needed) and tk not in seen_sa_t:
+                        seen_sa_t.add(tk)
+                        sa_inits.append(sc_ml)
+            if sa_inits:
+                sp_cur = len(best_prog) - optimal_len
+                if fast_screen:
+                    sa_bud = 0.18 if sp_cur >= 2 else 0.12
+                    sa_iters = 1600
+                else:
+                    sa_bud = 0.90 if (n_trials >= 120 and sp_cur >= 6) else (0.75 if (n_trials >= 120 and sp_cur >= 4) else (0.50 if sp_cur >= 2 else 0.30))
+                    sa_iters = 7500 if sa_bud >= 0.45 else 3500
+                if comp_dl is not None:
+                    sa_bud = min(sa_bud, max(0.05, (comp_dl - time.monotonic()) * 0.65))
+                p_sa_topo = _cpp_sa_fn(
+                    puzzle, defs, needed, sa_inits, time_budget=sa_bud, max_iters=sa_iters, n_threads=eff_nt,
+                )
+                if p_sa_topo is not None and len(p_sa_topo) < len(best_prog):
+                    best_prog = p_sa_topo
+        except Exception:
+            pass
+
+    # Fallback Python liveness SA pre-search + exact-allocator hill-climbing when C++ SA is unavailable or tiny DAG
     sa_pool: list[tuple[list[int], dict[int, int]]] = []
-    if best_prog is not None and len(best_prog) > optimal_len and len(targets) > 2 and n_trials > 0 and not _past_comp_dl():
+    if _cpp_sa_fn is None and best_prog is not None and len(best_prog) > optimal_len and len(targets) > 2 and n_trials > 0 and not _past_comp_dl():
         nodes_l = sorted(needed)
         n_l = len(nodes_l)
         idx_l = {v: i for i, v in enumerate(nodes_l)}
@@ -1449,7 +1778,7 @@ def compile_dag(
             if len(best_prog) == optimal_len:
                 break
 
-    if best_prog is not None and len(best_prog) > optimal_len and len(targets) > 2 and n_trials > 0 and not _past_comp_dl():
+    if _cpp_sa_fn is None and best_prog is not None and len(best_prog) > optimal_len and len(targets) > 2 and n_trials > 0 and not _past_comp_dl():
         rng = random.Random(42)
         t_start = time.monotonic()
         cur_order = list(best_order)
@@ -1511,8 +1840,12 @@ def compile_dag(
         sc_mlive = _schedule_min_live(needed, defs, height)
         if tuple(sc_mlive) not in seen_sr:
             cand_sr.append(sc_mlive)
+        if _cpp_sa_fn is not None:
+            cand_sr = cand_sr[:3]
+        elif fast_screen or n_trials <= 32:
+            cand_sr = cand_sr[:6]
         for sc_try in cand_sr:
-            if _past_comp_dl():
+            if _past_comp_dl() or len(best_prog) == optimal_len:
                 break
             try:
                 p_sr = _allocate_schedule(puzzle, sc_try, defs, soft_remat=True)
@@ -1521,24 +1854,97 @@ def compile_dag(
             except RuntimeError:
                 pass
 
+    top_seed: Optional[int] = None
     if best_prog is not None and len(best_prog) > optimal_len and seeds and not _past_comp_dl():
+        # Partial + full dead-seed reclamation sweep: pin top-depended seeds for remat while freeing others early
+        seed_use_cnt = {s: 0 for s in seeds}
+        for v_n in needed:
+            _, pa_n, pb_n = defs[v_n]
+            if pa_n in seed_use_cnt:
+                seed_use_cnt[pa_n] += 1
+            if pb_n in seed_use_cnt and pb_n != pa_n:
+                seed_use_cnt[pb_n] += 1
+        top_seed = max(seed_use_cnt, key=lambda k: (seed_use_cnt[k], -k))
+        full_fd = (not fast_screen) and n_trials > 48
+        if _cpp_sa_fn is not None:
+            # C++ SA already swept free_dead_seeds={0,1} x rw={0.15,0.35,0.65,1.0}; only test pinned top_seed when applicable
+            pin_opts: list[Optional[frozenset[int]]] = (
+                [frozenset([top_seed])] if (full_fd and len(seeds) >= 2) else []
+            )
+            rw_opts = (0.15, 0.35)
+            max_fd = 2
+        else:
+            pin_opts = (
+                [None, frozenset([top_seed])] if (full_fd and len(seeds) >= 2) else [None]
+            )
+            rw_opts = (0.15, 0.35, 1.0) if full_fd else (0.15, 0.35)
+            max_fd = 3 if full_fd else 2
+
         fd_cands: list[list[int]] = []
         if best_sched is not None:
             fd_cands.append(best_sched)
         for sc_t in reversed(top_scheds[-4:]):
             if sc_t not in fd_cands:
                 fd_cands.append(sc_t)
-        for sc_fd in fd_cands:
+                if len(fd_cands) >= max_fd:
+                    break
+        for sc_fd in fd_cands[:max_fd]:
             if _past_comp_dl() or len(best_prog) == optimal_len:
                 break
-            for sr_flag in (False, True):
-                try:
-                    p_fd = _allocate_schedule(puzzle, sc_fd, defs, soft_remat=sr_flag, free_dead_seeds=True)
-                    if len(p_fd) < len(best_prog):
-                        best_prog = p_fd
-                        best_sched = sc_fd
-                except RuntimeError:
-                    pass
+            for pin_opt in pin_opts:
+                if _past_comp_dl() or len(best_prog) == optimal_len:
+                    break
+                for rw_try in rw_opts:
+                    if _past_comp_dl() or len(best_prog) == optimal_len:
+                        break
+                    try:
+                        p_fd = _allocate_schedule(
+                            puzzle, sc_fd, defs, rem_weight=rw_try, free_dead_seeds=True, pinned_seeds=pin_opt,
+                        )
+                        if len(p_fd) < len(best_prog):
+                            best_prog = p_fd
+                            best_sched = sc_fd
+                    except RuntimeError:
+                        pass
+
+    if (
+        not fast_screen
+        and n_trials >= 48
+        and best_prog is not None
+        and len(best_prog) > optimal_len + 1
+        and best_sched is not None
+        and len(needed) >= 12
+        and not _past_comp_dl(0.10)
+    ):
+        cp_tot_bud = min(0.45, max(0.10, (comp_dl - time.monotonic()) * 0.55)) if comp_dl is not None else 0.45
+        cp_end_dl = time.monotonic() + cp_tot_bud
+        peak_steps = _find_disjoint_spill_peaks(
+            defs, best_sched, puzzle.registers, len(seeds), min_sep=18, max_peaks=3,
+        ) or [None]  # type: ignore[list-item]
+        for pk_step in peak_steps:
+            if len(best_prog) <= optimal_len or _past_comp_dl(0.05):
+                break
+            rem_cp = cp_end_dl - time.monotonic()
+            if rem_cp < 0.06:
+                break
+            cp_sched = _cpsat_spill_window_schedule(
+                needed, defs, best_sched, puzzle.registers, len(seeds),
+                win_len=24, time_limit_s=min(0.22, rem_cp), cpsat_workers=eff_nt,
+                target_peak=pk_step,
+            )
+            if cp_sched is not None:
+                try_schedule(cp_sched)
+                if len(best_prog) > optimal_len and seeds and not _past_comp_dl():
+                    for pin_opt in ([None, frozenset([top_seed])] if (top_seed is not None and len(seeds) >= 2) else [None]):
+                        try:
+                            p_cp = _allocate_schedule(
+                                puzzle, cp_sched, defs, rem_weight=0.15, free_dead_seeds=True, pinned_seeds=pin_opt,
+                            )
+                            if len(p_cp) < len(best_prog):
+                                best_prog = p_cp
+                                best_sched = cp_sched
+                        except RuntimeError:
+                            pass
 
     if best_prog is None:
         best_prog = _emergency_compile(puzzle, defs, height)
@@ -1551,3 +1957,215 @@ def compile_dag(
     elif _prev_c is not None and len(best_prog) > len(_prev_c[1]):
         return list(_prev_c[1])
     return best_prog
+
+
+def _overwrite_kahn_schedule(
+    needed: set[int],
+    defs: dict[int, tuple[str, int, int]],
+    metric: dict[int, int],
+    *,
+    prefer_leaf_first: bool = True,
+) -> list[int]:
+    """
+    Topological Kahn schedule modeling Read-Before-Write in-place overwrites
+    (`dst == src1` or `dst == src2` on operand's last use -> delta_R <= 0) and
+    immediate freeing of zero-consumer leaf target registers.
+    """
+    nodes = sorted(needed)
+    n = len(nodes)
+    if n == 0:
+        return []
+    idx_of = {v: i for i, v in enumerate(nodes)}
+    pa = [-1] * n
+    pb = [-1] * n
+    deps_rem = [0] * n
+    init_out = [0] * n
+    children: list[list[int]] = [[] for _ in range(n)]
+    m_arr = [metric.get(v, 0) for v in nodes]
+
+    for i, v in enumerate(nodes):
+        _, a, b = defs[v]
+        ia = idx_of.get(a, -1)
+        ib = idx_of.get(b, -1)
+        d = 0
+        if ia >= 0:
+            pa[i] = ia
+            d += 1
+            children[ia].append(i)
+            init_out[ia] += 1
+        if ib >= 0 and ib != ia:
+            pb[i] = ib
+            d += 1
+            children[ib].append(i)
+            init_out[ib] += 1
+        deps_rem[i] = d
+
+    out_rem = list(init_out)
+    ready = [i for i in range(n) if deps_rem[i] == 0]
+    order: list[int] = []
+    while ready:
+        best_pos = 0
+        best_key = None
+        for ri, u in enumerate(ready):
+            ia = pa[u]
+            ib = pb[u]
+            freed = (1 if ia >= 0 and out_rem[ia] == 1 else 0) + (
+                1 if ib >= 0 and ib != ia and out_rem[ib] == 1 else 0
+            )
+            keeps = 1 if init_out[u] > 0 else 0
+            delta_r = keeps - freed
+            in_place = 0 if freed >= 1 else 1
+            leaf_first = (0 if keeps == 0 else 1) if prefer_leaf_first else 0
+            k_u = (leaf_first, in_place, delta_r, init_out[u], m_arr[u], nodes[u])
+            if best_key is None or k_u < best_key:
+                best_key = k_u
+                best_pos = ri
+        u = ready.pop(best_pos)
+        order.append(nodes[u])
+        ia = pa[u]
+        ib = pb[u]
+        if ia >= 0:
+            out_rem[ia] -= 1
+        if ib >= 0:
+            out_rem[ib] -= 1
+        for ch in children[u]:
+            deps_rem[ch] -= 1
+            if deps_rem[ch] == 0:
+                ready.append(ch)
+    return order if len(order) == n else []
+
+
+def register_aware_pebble_schedule(
+    puzzle: Puzzle,
+    defs: dict[int, tuple[str, int, int]],
+    best_prog: Optional[list[Instruction]] = None,
+    *,
+    time_budget_s: float = 1.5,
+    n_threads: int = 1,
+) -> Optional[list[Instruction]]:
+    """
+    Closer 3 Exact 48-Pebble Scheduler (triggered strictly when `spills > 0`):
+      Runs overwrite-aware Sethi-Ullman / min-cut ordering + 1.5s CP-SAT spill-window
+      rescheduling + C++17 exact-allocator SA and dead-seed sweep.
+    """
+    t0 = time.monotonic()
+    seeds = set(puzzle.seeds)
+    targets = sorted(set(puzzle.targets) - seeds)
+    needed = _extract_needed_subgraph(puzzle, defs)
+    if not needed:
+        return []
+    optimal_len = len(needed)
+    if best_prog is not None and len(best_prog) <= optimal_len:
+        return best_prog
+
+    cur_best = list(best_prog) if best_prog is not None else compile_dag(
+        puzzle, defs, n_trials=48, max_time_s=min(0.6, time_budget_s * 0.4), n_threads=n_threads,
+    )
+    if len(cur_best) <= optimal_len:
+        return cur_best
+
+    height = _compute_heights(needed, seeds, defs)
+    ershov = _compute_ershov(needed, seeds, defs)
+    eff_nt = max(1, min(16, int(n_threads)))
+    dl = t0 + max(0.3, float(time_budget_s))
+
+    cand_scheds: list[list[int]] = []
+    seen_s: set[tuple[int, ...]] = set()
+
+    def _add_sc(sc: list[int]) -> None:
+        if len(sc) == optimal_len:
+            tk = tuple(sc)
+            if tk not in seen_s:
+                seen_s.add(tk)
+                cand_scheds.append(sc)
+
+    for m_ev in (ershov, height):
+        for pf in (True, False):
+            _add_sc(_overwrite_kahn_schedule(needed, defs, m_ev, prefer_leaf_first=pf))
+        for ord_fn in (
+            _mincut_target_order(targets, seeds, defs, height),
+            _community_target_order(targets, seeds, defs, height, n_regs=puzzle.registers, heavy_hub_weight=3),
+            _hub_cluster_target_order(targets, seeds, defs, ershov),
+        ):
+            _add_sc(_schedule_dfs(ord_fn, seeds, defs, m_ev, lighter_first_on_tie=False))
+            _add_sc(_schedule_dfs(ord_fn, seeds, defs, m_ev, lighter_first_on_tie=True))
+    if time.monotonic() < dl:
+        for pf in (True, False):
+            for b_sc in _schedule_min_live_beam(needed, defs, height, ershov, seeds, puzzle.registers, beam_w=24, pressure_first=pf)[:4]:
+                _add_sc(b_sc)
+
+    # Sort initial schedules by lowest register peak/overflow before running exact allocator
+    scored_sc: list[tuple[tuple[int, int, int], list[int]]] = []
+    for sc in cand_scheds:
+        ov_s, ov_st, pk_v, _, _, _ = _compute_live_curve(defs, sc, puzzle.registers, len(seeds))
+        scored_sc.append(((ov_s, ov_st, pk_v), sc))
+    scored_sc.sort(key=lambda it: it[0])
+
+    top_sched: Optional[list[int]] = scored_sc[0][1] if scored_sc else None
+    pin_opts: list[Optional[frozenset[int]]] = [None]
+    if seeds:
+        seed_cnt: dict[int, int] = {s: 0 for s in seeds}
+        for vn in needed:
+            _, a, b = defs[vn]
+            if a in seed_cnt:
+                seed_cnt[a] += 1
+            if b in seed_cnt and b != a:
+                seed_cnt[b] += 1
+        top_s = max(seed_cnt, key=lambda s: (seed_cnt[s], -s))
+        if len(seeds) >= 2:
+            pin_opts.append(frozenset([top_s]))
+
+    for _, sc in scored_sc[:10]:
+        if time.monotonic() >= dl or len(cur_best) <= optimal_len:
+            break
+        for fd in (True, False):
+            if fd and not seeds:
+                continue
+            for po in (pin_opts if fd else (None,)):
+                for rw in (0.15, 0.35, 1.0):
+                    try:
+                        p_a = _allocate_schedule(puzzle, sc, defs, rem_weight=rw, free_dead_seeds=fd, pinned_seeds=po)
+                        if len(p_a) < len(cur_best):
+                            cur_best = p_a
+                            top_sched = sc
+                    except RuntimeError:
+                        pass
+
+    if len(cur_best) > optimal_len and puzzle.registers <= 64 and len(seeds) <= 64 and (dl - time.monotonic()) >= 0.25:
+        try:
+            from src.sa_engine import get_sa_clib, sa_optimize_topo_schedule
+            if get_sa_clib() is not None and scored_sc:
+                sa_in = [it[1] for it in scored_sc[:8]]
+                p_sa = sa_optimize_topo_schedule(
+                    puzzle, defs, needed, sa_in,
+                    time_budget=min(0.65, max(0.15, (dl - time.monotonic()) * 0.50)),
+                    max_iters=6000, n_threads=eff_nt,
+                )
+                if p_sa is not None and len(p_sa) < len(cur_best):
+                    cur_best = p_sa
+        except Exception:
+            pass
+
+    if len(cur_best) > optimal_len and top_sched is not None and (dl - time.monotonic()) >= 0.18:
+        peaks = _find_disjoint_spill_peaks(defs, top_sched, puzzle.registers, len(seeds), min_sep=14, max_peaks=4) or [None]
+        for pk_s in peaks:
+            if len(cur_best) <= optimal_len or time.monotonic() >= dl - 0.05:
+                break
+            cp_sc = _cpsat_spill_window_schedule(
+                needed, defs, top_sched, puzzle.registers, len(seeds),
+                win_len=28, time_limit_s=min(0.35, dl - time.monotonic()), cpsat_workers=eff_nt,
+                target_peak=pk_s,
+            )
+            if cp_sc is not None:
+                for fd in (True, False):
+                    if fd and not seeds:
+                        continue
+                    try:
+                        p_cp = _allocate_schedule(puzzle, cp_sc, defs, rem_weight=0.15, free_dead_seeds=fd)
+                        if len(p_cp) < len(cur_best):
+                            cur_best = p_cp
+                            top_sched = cp_sc
+                    except RuntimeError:
+                        pass
+
+    return cur_best

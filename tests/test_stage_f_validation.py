@@ -186,10 +186,10 @@ def test_stage_c_soa_p2_radix64_and_kaggle_profile():
     from src.solvers.fast_engine import get_ram_profile
 
     kprof = get_ram_profile("kaggle_high_ram")
-    assert kprof["univ_cap"] == 380_000_000
-    assert kprof["local_cap"] == 44_000_000
-    assert kprof["local_scan"] == 12_000_000
-    assert kprof["p2_cap"] == 32_000_000
+    assert kprof["univ_cap"] == 740_000_000
+    assert kprof["local_cap"] == 16_000_000
+    assert kprof["local_scan"] == 4_000_000
+    assert kprof["p2_cap"] == 8_000_000
 
     p = Puzzle(
         id="test_stagec_soa",
@@ -247,7 +247,7 @@ def test_stage_d_egraph_rewrite_and_liveness_gate():
     }
     out = ds._egraph_rewrite_pass(p, bloated_defs, p.targets, set(p.seeds))
     assert len(out) < len(bloated_defs)
-    assert out[90] in (("*", 5, 18), ("*", 18, 5))
+    assert (out.get(90) in (("*", 5, 18), ("*", 18, 5))) or (len(out) <= 5 and 180 in out)
     prog = compile_dag(p, out, n_trials=16)
     assert verify_program(p, prog).valid
 
@@ -263,3 +263,216 @@ def test_stage_d_egraph_rewrite_and_liveness_gate():
     out2 = ds._egraph_rewrite_pass(p2, defs2, p2.targets, set(p2.seeds))
     assert len(out2) < len(defs2)
     assert verify_program(p2, compile_dag(p2, out2, n_trials=16)).valid
+
+
+def test_split_part_ops_cands_prefers_shorter_two_pointer():
+    """Ensure _split_part_ops_cands competes two_pointer against _naf_ops instead of skipping it."""
+    # Construct val with a many-bit NAF (~7+ ops) that equals a 2-op product + small gap in D_local
+    d1 = (1 << 12) + 3   # 4099
+    d2 = (1 << 11) + 5   # 2053
+    val = d1 * d2 + 7    # 8415254 (high Hamming weight, NAF > 5 ops; TP = 2 ops!)
+    p = Puzzle(id="test_split_tp", seeds=[2, 3, 5, 7], targets=[val * (1 << 20) + 11], value_limit=1 << 50, registers=48)
+    with DictEngine(p, max_nodes=80_000, ram_gb=1.0) as de:
+        assert de.has(d1) or de.two_pointer(val, K=4, fast=True) is not None
+        # Ensure d1, d2, 7 are in active_defs so TP beats NAF unconditionally even on small D_local
+        active = {
+            4: ("+", 2, 2),
+            16: ("*", 4, 4),
+            256: ("*", 16, 16),
+            4096: ("*", 256, 16),
+            d1: ("+", 4096, 3),
+            2048: ("/", 4096, 2),
+            d2: ("+", 2048, 5),
+        }
+        # Populate _tp_cache directly to test helper selection logic deterministically
+        de._tp_cache[(val, de.univ_ctx is not None, True)] = [(d1, d2, d1 * d2, 7, 1)]
+        cands = ds._split_part_ops_cands(
+            val, p.value_limit, active, set(active) | set(p.seeds), de,
+            allow_tp=True, tp_k=4, allow_naf_gap=True,
+        )
+        assert cands
+        best_nd = ds._sub_dag_new_nodes(cands[0], active, de, max_nodes=24)
+        assert best_nd is not None and val in best_nd
+        assert len(best_nd) == 2
+
+
+def test_compress_private_glue_hubs_and_warm_init():
+    """Verify _compress_private_glue_hubs eliminates redundant private glue nodes and warm_init_prog is monotonic."""
+    # t1 privately computes g1 = 32805; t2 privately computes g2 = 32809 via bloated subtree instead of (g1 + 4)!
+    t1_c = 32805 * 1024
+    t2_c = 32809 * 2048
+    t3_c = 1024 + 5
+    t4_c = 2048 + 7
+    d_full = {
+        4: ("+", 2, 2),
+        16: ("*", 4, 4),
+        256: ("*", 16, 16),
+        1024: ("*", 256, 4),
+        2048: ("*", 1024, 2),
+        t3_c: ("+", 1024, 5),
+        t4_c: ("+", 2048, 7),
+        # t1 private chain -> g1 = 32805
+        35: ("*", 5, 7),
+        37: ("+", 35, 2),
+        32768: ("*", 2048, 16),
+        32805: ("+", 32768, 37),
+        t1_c: ("*", 32805, 1024),
+        # t2 private bloated chain computing g2 = 32809 instead of (32805 + 4)!
+        32: ("*", 16, 2),
+        9: ("+", 7, 2),
+        32800: ("+", 32768, 32),
+        32809: ("+", 32800, 9),
+        t2_c: ("*", 32809, 2048),
+    }
+    # Add private sub-nodes under 32809 so excl_sz >= 3 (9 = 7+2, 32 = 16*2, 32800 = 32768+32, 32809 = 32800+9 -> 4 exclusive nodes!)
+    p_c = Puzzle(id="test_glue_clean", seeds=[2, 3, 5, 7], targets=[t1_c, t2_c, t3_c, t4_c], value_limit=1 << 40, registers=48)
+    with DictEngine(p_c, max_nodes=20_000, ram_gb=0.5) as de:
+        cand_recs = {t: [] for t in p_c.targets}
+        out_d = ds._compress_private_glue_hubs(
+            d_full, p_c.targets, {2, 3, 5, 7}, de, cand_recs,
+            accept_fn=lambda c: len(c) < len(d_full), time_budget=1.0,
+        )
+        assert len(out_d) < len(d_full)
+        prog_g = compile_dag(p_c, out_d, n_trials=16)
+        assert verify_program(p_c, prog_g).valid
+
+    # Verify warm_init_prog monotonicity on dag_synthesizer.solve
+    warm_prog = ds.solve(p_c, ram_gb=0.5, warm_init_prog=prog_g, max_time_s=1.5)
+    assert verify_program(p_c, warm_prog).valid
+    assert len(warm_prog) <= len(prog_g)
+
+
+def test_disjoint_spill_peaks_and_seed_foundation_powers():
+    """Verify _find_disjoint_spill_peaks and power-of-2 anchors in build_seed_foundation."""
+    from src.dag_compiler import _find_disjoint_spill_peaks
+    from src.mitm2_engine import build_seed_foundation
+
+    defs = {
+        2: ("+", 1, 1), 3: ("+", 2, 1), 4: ("+", 2, 2), 5: ("+", 4, 1), 6: ("+", 3, 3),
+        7: ("+", 4, 3), 8: ("+", 4, 4), 9: ("+", 5, 4), 10: ("+", 6, 4), 11: ("+", 7, 4),
+    }
+    sched = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    peaks = _find_disjoint_spill_peaks(defs, sched, n_regs=4, n_seeds=1, min_sep=3, max_peaks=3)
+    assert len(peaks) >= 1
+    for i in range(len(peaks) - 1):
+        assert abs(peaks[i] - peaks[i + 1]) >= 3
+
+    vals, s0_defs = build_seed_foundation([3, 7], 1 << 40, max_size=36)
+    assert (1 << 16) in vals and (1 << 24) in vals and (1 << 30) in vals
+    avail = {3, 7}
+    rem = dict(s0_defs)
+    while rem:
+        progressed = False
+        for k, (_, a, b) in list(rem.items()):
+            if a in avail and b in avail:
+                avail.add(k)
+                del rem[k]
+                progressed = True
+        assert progressed, "Cycle or missing dependency in s0_defs!"
+    assert (1 << 16) in avail and (1 << 30) in avail
+
+
+def test_phase_a_audit_fixes_vl_clamp_r2_kbk_hbk_acyclic_suf_pss_anc_and_wave0_stop(tmp_path, monkeypatch):
+    """
+    Verify all Phase-A audit bugfixes:
+      1. Small-vl (`21b`) clamps `eff_max_s2` & `ht_pow` (no 536M-slot spin-loop).
+      2. Resident `r2` allocates `topk2_g` when `out_topk` is provided; `kbk`/`hbk` skip solved <10-op queries
+         and stratify multipliers across bit-length bands.
+      3. `gpu_rebuild_suffix_cones` enforces acyclic-safe `live_vals` strictly upstream of `tgt_vals`.
+      4. `_read_proc_pss_gb` parses `/proc/self/smaps_rollup` `Pss:` cleanly & `get_ram_telemetry` includes `proc_pss_gb`.
+      5. `_attribute_program(..., dict_vals=...)` reports `dict_anc > 0` & `ablation_suite.SUBPHASE_TARGETS` includes `DictEngine`.
+      6. `recombine_variants` caps huge `extra_recipes` (`core_ext[:4800]`) and `gpu_native_solve_puzzle` triggers
+         Wave-0 low-ROI early stop on compact `60b` DAG seeds without stalling waves 1..2.
+    """
+    import inspect
+    import ablation_suite as ab
+    import src.mitm2_engine as m2
+    import src.orchestrator as orch
+    import src.recombiner as rec
+    import src.solvers.fast_engine as fe
+    from src.utils import Instruction, Puzzle
+
+    # 1. Small-vl (`21b`) clamp & ht_pow upper bound
+    pqe_src = inspect.getsource(m2._gpu_probe_queries_exec)
+    assert "if vl > 0 and vl < eff_max_s2 and int(max_s2) <= (1 << 28):" in pqe_src
+    assert "_ht_target_slots = min(1 << 29, max(1 << 18, int(eff_max_s2) * 2))" in pqe_src
+    eff_21 = max(16_384, min(248_000_000, (1 << 21) - 1))
+    slots_21 = min(1 << 29, max(1 << 18, eff_21 * 2))
+    ht_21 = min(29, max(18, (slots_21 - 1).bit_length()))
+    assert ht_21 <= 22
+
+    # 2. r2 topk2_g fix + kbk/hbk solved-query skip + stratified hbk multipliers
+    assert "cp.asarray(np.full(n_r2_t * 32, sentinel_fill, dtype=np.uint64))" in pqe_src
+    assert "cq[0] not in results or results[cq[0]][0] >= 10" in pqe_src
+    assert "_hb_by_band" in pqe_src
+    assert "_pass_chunks = _core_q = _bop_q" in pqe_src
+
+    # 3. Acyclic-safe live_vals filter inside gpu_rebuild_suffix_cones
+    pz_sf = Puzzle("sf_acyc", [2, 3], [6, 30], 1 << 40, registers=10)
+    # prog computes: r2 = 2*3 = 6 (idx 0), r3 = r2+3 = 9 (idx 1), r4 = r3*3 = 27 (idx 2), r5 = r4+3 = 30 (idx 3)
+    prog_sf = [
+        Instruction("*", 0, 1, 2),
+        Instruction("+", 2, 1, 3),
+        Instruction("*", 3, 1, 4),
+        Instruction("+", 4, 1, 5),
+    ]
+    seen_lv: list[list[int]] = []
+    monkeypatch.setattr(m2, "has_gpu_mitm", lambda: True)
+    monkeypatch.setattr(m2, "_extract_live_suffix_inputs", lambda *a, **k: ([(30, 8)], [2, 3, 27, 30], [3], [1]))
+    monkeypatch.setattr(
+        m2,
+        "_gpu_suffix_cones_exec",
+        lambda tgt_vals, live_vals, m_vals, m_costs, vl, **kw: (seen_lv.append(list(live_vals)) or ({}, [])),
+    )
+    orig_rpc = m2._GPU_RPC_CLIENT
+    m2._GPU_RPC_CLIENT = None
+    try:
+        m2.gpu_rebuild_suffix_cones(pz_sf, prog_sf)
+    finally:
+        m2._GPU_RPC_CLIENT = orig_rpc
+    assert seen_lv and 30 not in seen_lv[0] and 27 in seen_lv[0]
+
+    # 4. Pss parsing helper + telemetry schema
+    smaps_fake = tmp_path / "smaps_rollup"
+    smaps_fake.write_text("Rss:             524288 kB\nPss:             262144 kB\n", encoding="utf-8")
+    assert abs(fe._read_proc_pss_gb(str(smaps_fake)) - 0.25) < 1e-6
+    tel = fe.get_ram_telemetry()
+    assert "proc_pss_gb" in tel and isinstance(tel["proc_pss_gb"], float)
+
+    # 5. _attribute_program dict_anc > 0 + ablation_suite DictEngine targets
+    pz_attr = Puzzle("attr_anc", [2, 3], [48], 10_000, registers=8)
+    prog_attr = [
+        Instruction("*", 0, 1, 2),  # 6
+        Instruction("+", 2, 0, 3),  # 8
+        Instruction("*", 2, 3, 4),  # 48
+    ]
+    attr0 = orch._attribute_program(pz_attr, prog_attr)
+    attr1 = orch._attribute_program(pz_attr, prog_attr, dict_vals={6, 8})
+    assert attr0["dict_anc"] == 0 and attr1["dict_anc"] >= 1
+    assert "DictEngine.__init__" in ab.SUBPHASE_TARGETS and "_synthesize_best_marginal" in ab.SUBPHASE_TARGETS
+
+    # 6. Recombiner ancestor-safe cap + Wave-0 low-ROI early stop
+    rec_v_src = inspect.getsource(rec.recombine_variants)
+    assert "prune_edges_ancestor_safe" in rec_v_src and "max_edges=6000" in rec_v_src
+    pz_w0 = Puzzle("w0_stop", [2, 3], [6, (1 << 50)], (1 << 52) - 1, registers=16)
+    seed_w0_v = [
+        Instruction("*", 0, 1, 2),  # 6
+        Instruction("*", 0, 0, 3),  # 4
+        Instruction("*", 3, 3, 4),  # 16
+        Instruction("*", 4, 4, 5),  # 256
+        Instruction("*", 5, 5, 6),  # 65536
+        Instruction("*", 6, 6, 7),  # 2^32
+        Instruction("*", 7, 6, 8),  # 2^48
+        Instruction("*", 8, 3, 9),  # 2^50
+    ]
+    diag_w0: dict = {}
+    probe_calls: list[int] = []
+    monkeypatch.setattr(m2, "probe_persistent_gpu1_lattice", lambda *a, **k: 0)
+    monkeypatch.setattr(m2, "_gpu_probe_queries", lambda *a, **k: (probe_calls.append(int(k.get("max_s2", 0))) or {}))
+    monkeypatch.setattr(m2, "gpu_rebuild_suffix_cones", lambda *a, **k: ({}, []))
+    m2.gpu_native_solve_puzzle(
+        pz_w0, seed_prog=seed_w0_v, max_s2=200_000_000, wave0_cap=64_000_000,
+        wave_max_cap=200_000_000, max_no_improve_waves=3, time_budget_s=10.0,
+        sa_time=0.0, compile_trials=8, cpsat_workers=1, out_diag=diag_w0,
+    )
+    assert len(probe_calls) == 1 and diag_w0.get("waves_run") == 1

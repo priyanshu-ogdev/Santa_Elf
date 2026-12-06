@@ -24,17 +24,19 @@ def solve(puzzle: Puzzle) -> list[Instruction]:
     Falls back cleanly to `fallback.solve` if outside limit or search cap reached.
     """
     if puzzle.value_limit > 250:
-        from src.solvers import fallback
-        return fallback.solve(puzzle)
+        from src.solvers import binary_shared, fallback
+        cands = [binary_shared.solve(puzzle), fallback.solve(puzzle)]
+        return min(cands, key=len)
 
-    max_s = 150_000 if puzzle.value_limit <= 40 else 80_000
-    t_lim = 0.8 if puzzle.value_limit <= 40 else 0.25
+    max_s = 150_000 if puzzle.value_limit <= 40 else 120_000
+    t_lim = 0.8 if puzzle.value_limit <= 40 else 0.50
     result = _best_first_search(puzzle, max_states=max_s, time_limit=t_lim)
     if result is not None:
         return result
 
-    from src.solvers import fallback
-    return fallback.solve(puzzle)
+    from src.solvers import binary_shared, fallback
+    cands = [binary_shared.solve(puzzle), fallback.solve(puzzle)]
+    return min(cands, key=len)
 
 
 def _best_first_search(
