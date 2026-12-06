@@ -2551,6 +2551,10 @@ __device__ __forceinline__ void rb_resolve_s3(
         *out_op = (unsigned char)((m >> 26) & 7U);
         *out_a = s1_vals[(m >> 13) & 0x1FFFU];
         *out_b = s1_vals[m & 0x1FFFU];
+    } else if ((m >> 30) != 0U) {
+        *out_op = (unsigned char)((m >> 27) & 7U);
+        *out_a = s2_vals[(m >> 11) & 0xFFFFU];
+        *out_b = s1_vals[m & 0x7FFU];
     } else {
         *out_op = (unsigned char)(m & 7U);
         *out_b = b_vals[(m >> 3) & 0x3FU];
@@ -2637,10 +2641,10 @@ __device__ __forceinline__ void rb_emit_dm(
     if (oi >= max_out) return;
     unsigned long long q_pa = 0ULL, q_pb = 0ULL, r_pa = 0ULL, r_pb = 0ULL;
     unsigned char q_pop = 255, r_pop = 255;
-    if (cq == 3 && sq_idx != 0xFFFFFFFFU) {
+    if (cq >= 3 && sq_idx != 0xFFFFFFFFU) {
         rb_resolve_s3(sq_idx, s3_meta, b_vals, s1_vals, s2_vals, &q_pa, &q_pop, &q_pb);
     }
-    if (cr == 3 && sr_idx != 0xFFFFFFFFU) {
+    if (cr >= 3 && sr_idx != 0xFFFFFFFFU) {
         rb_resolve_s3(sr_idx, s3_meta, b_vals, s1_vals, s2_vals, &r_pa, &r_pop, &r_pb);
     }
     dm_meta[oi] = ((unsigned long long)(tot_c & 0xFU) << 60)
@@ -2682,7 +2686,7 @@ void k_rb_low_insert(
 
 extern "C" __global__
 void k_rb_s3_insert(
-    unsigned int mode, // 0: S1 o S1 (ia<=ib), 1: S2 o B
+    unsigned int mode, // 0: S1 o S1 (ia<=ib), 1: S2 o B, 2: S2[:65536] o S1[:2048] focused band
     const unsigned long long* __restrict__ a_vals,
     unsigned int n_a,
     const unsigned long long* __restrict__ b_vals,
@@ -2738,6 +2742,10 @@ void k_rb_s3_insert(
         for (unsigned int op = 0U; op < 6U; ++op) {
             unsigned long long rv = cands[op];
             if (rv == 0ULL || rv > vl) continue;
+            if (mode == 2U) {
+                unsigned long long lo_m2 = (sqrt_hi < vl) ? (sqrt_hi >> 4) : 1ULL;
+                if (rv < lo_m2 || rv > sqrt_hi) continue;
+            }
             if (*((const volatile unsigned int*)s3_count) >= max_s3) return;
             unsigned int bl = 64U - (unsigned int)__clzll(rv);
             unsigned int b_idx = (bl < 64U) ? bl : 63U;
@@ -2770,6 +2778,8 @@ void k_rb_s3_insert(
                         s3_vals[oi] = rv;
                         if (mode == 0U) {
                             s3_meta[oi] = (1U << 31) | (op << 26) | ((ia & 0x1FFFU) << 13) | (ib & 0x1FFFU);
+                        } else if (mode == 2U) {
+                            s3_meta[oi] = (1U << 30) | (op << 27) | ((ia & 0xFFFFU) << 11) | (ib & 0x7FFU);
                         } else {
                             s3_meta[oi] = (ia << 9) | ((ib & 0x3FU) << 3) | op;
                         }
@@ -2803,6 +2813,33 @@ void k_rb_s3_index_ht(
             if (k == 0ULL) break;
             if (k == v) {
                 s3_ht_idx[slot] = (unsigned int)idx;
+                break;
+            }
+            slot = (slot + 1ULL) & s3_mask;
+        }
+    }
+}
+
+extern "C" __global__
+void k_rb_s3_mark_c4(
+    const unsigned long long* __restrict__ s3_vals,
+    unsigned int n_s3_c3,
+    unsigned int n_s3,
+    const unsigned long long* __restrict__ s3_ht_keys,
+    unsigned int* __restrict__ s3_ht_idx,
+    unsigned long long s3_mask
+) {
+    unsigned long long step = (unsigned long long)gridDim.x * (unsigned long long)blockDim.x;
+    for (unsigned long long idx = (unsigned long long)blockIdx.x * (unsigned long long)blockDim.x + (unsigned long long)threadIdx.x + (unsigned long long)n_s3_c3;
+         idx < (unsigned long long)n_s3;
+         idx += step) {
+        unsigned long long v = s3_vals[idx];
+        unsigned long long slot = rb_hash64(v) & s3_mask;
+        for (unsigned int p = 0U; p < 96U; ++p) {
+            unsigned long long k = s3_ht_keys[slot];
+            if (k == 0ULL) break;
+            if (k == v) {
+                s3_ht_idx[slot] |= 0x80000000U;
                 break;
             }
             slot = (slot + 1ULL) & s3_mask;
@@ -2869,7 +2906,8 @@ void k_rb_divmod_s3(
         if (q >= 2ULL) {
             int cq = rb_low_find_cost(low_keys, low_meta, low_mask, q);
             if (cq < 0 && (focus_hi >= vl || q <= focus_hi)) {
-                if (rb_s3_find_idx(s3_ht_keys, s3_ht_idx, s3_mask, q) != 0xFFFFFFFFU) cq = 3;
+                unsigned int sq = rb_s3_find_idx(s3_ht_keys, s3_ht_idx, s3_mask, q);
+                if (sq != 0xFFFFFFFFU) cq = ((sq & 0x80000000U) != 0U) ? 4 : 3;
             }
             if (cq >= 0 && cd + (unsigned int)cq + 1U <= max_tot_cost) {
                 rb_record_dm_slot(ti, di, 0U, cd + (unsigned int)cq + 1U, cq, 0, dm_best_pk, k_dm_slots);
@@ -2878,20 +2916,33 @@ void k_rb_divmod_s3(
         return;
     }
 
-    // Check r in low_ht (B U S_1 U S_2) FIRST before touching global s3_ht_keys
+    // Check r in low_ht (B U S_1 U S_2) FIRST before touching global s3_ht_keys; allow (S3/S4, S3/S4)
     if (q >= 1ULL) {
         int cr = rb_low_find_cost(low_keys, low_meta, low_mask, r);
         int cq = rb_low_find_cost(low_keys, low_meta, low_mask, q);
-        if (cr >= 0) {
-            if (cq < 0 && (focus_hi >= vl || q <= focus_hi) && cd + 3U + (unsigned int)cr + 2U <= max_tot_cost) {
-                if (rb_s3_find_idx(s3_ht_keys, s3_ht_idx, s3_mask, q) != 0xFFFFFFFFU) cq = 3;
+        if (cq < 0 && (focus_hi >= vl || q <= focus_hi)) {
+            unsigned int sq = rb_s3_find_idx(s3_ht_keys, s3_ht_idx, s3_mask, q);
+            if (sq != 0xFFFFFFFFU) {
+                int cq3 = ((sq & 0x80000000U) != 0U) ? 4 : 3;
+                int min_r = (cr >= 0) ? cr : 3;
+                if (cd + (unsigned int)cq3 + (unsigned int)min_r + 2U <= max_tot_cost) cq = cq3;
             }
-            if (cq >= 0 && cd + (unsigned int)cq + (unsigned int)cr + 2U <= max_tot_cost) {
-                rb_record_dm_slot(ti, di, 1U, cd + (unsigned int)cq + (unsigned int)cr + 2U, cq, cr, dm_best_pk, k_dm_slots);
-            }
-        } else if (cq >= 0 && cd + (unsigned int)cq + 5U <= max_tot_cost && (focus_hi >= vl || r <= focus_hi)) {
-            if (rb_s3_find_idx(s3_ht_keys, s3_ht_idx, s3_mask, r) != 0xFFFFFFFFU) {
-                rb_record_dm_slot(ti, di, 1U, cd + (unsigned int)cq + 5U, cq, 3, dm_best_pk, k_dm_slots);
+        }
+        if (cq >= 0) {
+            if (cr >= 0) {
+                unsigned int tot_c = cd + (unsigned int)cq + (unsigned int)cr + 2U;
+                if (tot_c <= max_tot_cost) {
+                    rb_record_dm_slot(ti, di, 1U, tot_c, cq, cr, dm_best_pk, k_dm_slots);
+                }
+            } else if ((focus_hi >= vl || r <= focus_hi) && cd + (unsigned int)cq + 5U <= max_tot_cost) {
+                unsigned int sr = rb_s3_find_idx(s3_ht_keys, s3_ht_idx, s3_mask, r);
+                if (sr != 0xFFFFFFFFU) {
+                    int cr3 = ((sr & 0x80000000U) != 0U) ? 4 : 3;
+                    unsigned int tot_c = cd + (unsigned int)cq + (unsigned int)cr3 + 2U;
+                    if (tot_c <= max_tot_cost) {
+                        rb_record_dm_slot(ti, di, 1U, tot_c, cq, cr3, dm_best_pk, k_dm_slots);
+                    }
+                }
             }
         }
     }
@@ -2903,16 +2954,29 @@ void k_rb_divmod_s3(
         if (hi > t && hi <= vl) {
             int cru = rb_low_find_cost(low_keys, low_meta, low_mask, ru);
             int cqu = rb_low_find_cost(low_keys, low_meta, low_mask, qu);
-            if (cru >= 0) {
-                if (cqu < 0 && (focus_hi >= vl || qu <= focus_hi) && cd + 3U + (unsigned int)cru + 2U <= max_tot_cost) {
-                    if (rb_s3_find_idx(s3_ht_keys, s3_ht_idx, s3_mask, qu) != 0xFFFFFFFFU) cqu = 3;
+            if (cqu < 0 && (focus_hi >= vl || qu <= focus_hi)) {
+                unsigned int squ = rb_s3_find_idx(s3_ht_keys, s3_ht_idx, s3_mask, qu);
+                if (squ != 0xFFFFFFFFU) {
+                    int cqu3 = ((squ & 0x80000000U) != 0U) ? 4 : 3;
+                    int min_ru = (cru >= 0) ? cru : 3;
+                    if (cd + (unsigned int)cqu3 + (unsigned int)min_ru + 2U <= max_tot_cost) cqu = cqu3;
                 }
-                if (cqu >= 0 && cd + (unsigned int)cqu + (unsigned int)cru + 2U <= max_tot_cost) {
-                    rb_record_dm_slot(ti, di, 2U, cd + (unsigned int)cqu + (unsigned int)cru + 2U, cqu, cru, dm_best_pk, k_dm_slots);
-                }
-            } else if (cqu >= 0 && cd + (unsigned int)cqu + 5U <= max_tot_cost && (focus_hi >= vl || ru <= focus_hi)) {
-                if (rb_s3_find_idx(s3_ht_keys, s3_ht_idx, s3_mask, ru) != 0xFFFFFFFFU) {
-                    rb_record_dm_slot(ti, di, 2U, cd + (unsigned int)cqu + 5U, cqu, 3, dm_best_pk, k_dm_slots);
+            }
+            if (cqu >= 0) {
+                if (cru >= 0) {
+                    unsigned int tot_c = cd + (unsigned int)cqu + (unsigned int)cru + 2U;
+                    if (tot_c <= max_tot_cost) {
+                        rb_record_dm_slot(ti, di, 2U, tot_c, cqu, cru, dm_best_pk, k_dm_slots);
+                    }
+                } else if ((focus_hi >= vl || ru <= focus_hi) && cd + (unsigned int)cqu + 5U <= max_tot_cost) {
+                    unsigned int sru = rb_s3_find_idx(s3_ht_keys, s3_ht_idx, s3_mask, ru);
+                    if (sru != 0xFFFFFFFFU) {
+                        int cru3 = ((sru & 0x80000000U) != 0U) ? 4 : 3;
+                        unsigned int tot_c = cd + (unsigned int)cqu + (unsigned int)cru3 + 2U;
+                        if (tot_c <= max_tot_cost) {
+                            rb_record_dm_slot(ti, di, 2U, tot_c, cqu, cru3, dm_best_pk, k_dm_slots);
+                        }
+                    }
                 }
             }
         }
@@ -2964,9 +3028,11 @@ void k_rb_divmod_collect(
     unsigned long long q = (sign == 2U) ? (q0 + 1ULL) : q0;
     unsigned long long r = (sign == 0U) ? 0ULL : ((sign == 1U) ? r0 : (d - r0));
 
-    unsigned int sq = (cq == 3) ? rb_s3_find_idx(s3_ht_keys, s3_ht_idx, s3_mask, q) : 0xFFFFFFFFU;
-    unsigned int sr = (cr == 3) ? rb_s3_find_idx(s3_ht_keys, s3_ht_idx, s3_mask, r) : 0xFFFFFFFFU;
-    if ((cq == 3 && sq == 0xFFFFFFFFU) || (cr == 3 && sr == 0xFFFFFFFFU)) return;
+    unsigned int sq = (cq >= 3) ? rb_s3_find_idx(s3_ht_keys, s3_ht_idx, s3_mask, q) : 0xFFFFFFFFU;
+    unsigned int sr = (cr >= 3) ? rb_s3_find_idx(s3_ht_keys, s3_ht_idx, s3_mask, r) : 0xFFFFFFFFU;
+    if ((cq >= 3 && sq == 0xFFFFFFFFU) || (cr >= 3 && sr == 0xFFFFFFFFU)) return;
+    if (sq != 0xFFFFFFFFU) sq &= 0x7FFFFFFFU;
+    if (sr != 0xFFFFFFFFU) sr &= 0x7FFFFFFFU;
 
     rb_emit_dm(
         ti, sign, tot_c, d, q, r, cq, sq, cr, sr,
@@ -2998,6 +3064,7 @@ void k_rb_probe_s3_batch(
     unsigned long long q = cands_q[idx];
     unsigned int sq = rb_s3_find_idx(s3_ht_keys, s3_ht_idx, s3_mask, q);
     if (sq != 0xFFFFFFFFU) {
+        sq &= 0x7FFFFFFFU;
         unsigned int oi = atomicAdd(out_cnt, 1U);
         if (oi < max_out) {
             out_cand_idx[oi] = idx;
@@ -3280,6 +3347,7 @@ def _get_rb_smitm_kernels(cp, dev_id: int) -> Optional[dict]:
                 "k_rb_low_insert",
                 "k_rb_s3_insert",
                 "k_rb_s3_index_ht",
+                "k_rb_s3_mark_c4",
                 "k_rb_divmod_s3",
                 "k_rb_divmod_collect",
                 "k_rb_probe_s3_batch",
@@ -4392,8 +4460,12 @@ struct RbSmitmCtx {
         uint32_t s2_hi_cap = (vl >= (1ULL << 46)) ? ((max_s2_eff * 35u) / 100u) : max_s2_eff;
         uint32_t s2_hi_cnt = 0u;
         uint32_t band_cap_lo = std::max<uint32_t>(4096u, max_s2_eff / 10u);
-        std::vector<uint64_t> overflow_v;
-        std::vector<uint32_t> overflow_m;
+        uint32_t pri_mid_cnt[65] = {0};
+        uint32_t pri_mid_cap = (vl >= (1ULL << 46)) ? 3600u : 0u;
+        std::vector<uint64_t> pri_mid_v, pri_lo_v, pri_hi_v, overflow_v;
+        std::vector<uint32_t> pri_mid_m, pri_lo_m, pri_hi_m, overflow_m;
+        pri_mid_v.reserve(65536u);
+        pri_mid_m.reserve(65536u);
 
         for (size_t si = 0; si < s1_vals.size(); ++si) {
             uint64_t a = s1_vals[si];
@@ -4419,15 +4491,27 @@ struct RbSmitmCtx {
                     uint32_t meta = ((uint32_t)si << 9) | ((uint32_t)bi << 3) | (uint32_t)k;
                     int bl = rb_bitlen64(rv);
                     bool is_hi_s2 = (s2_sqrt_hi < vl && rv > s2_sqrt_hi);
-                    bool accept_pri = (!is_hi_s2 && (bl < 14 || band_cnt[bl] < band_cap_lo))
-                                   || (is_hi_s2 && s2_hi_cnt < s2_hi_cap && band_cnt[bl] < band_cap);
-                    if (accept_pri) {
-                        if (tmp_v.size() < max_s2_eff) {
-                            tmp_v.push_back(rv);
-                            tmp_m.push_back(meta);
+                    if (!is_hi_s2 && bl >= 14 && bl <= 64 && pri_mid_cnt[bl] < pri_mid_cap && pri_mid_v.size() < 65536u) {
+                        pri_mid_v.push_back(rv);
+                        pri_mid_m.push_back(meta);
+                        ++pri_mid_cnt[bl];
+                        ++band_cnt[bl];
+                    } else if (!is_hi_s2 && (bl < 14 || band_cnt[bl] < band_cap_lo)) {
+                        if (tmp_v.size() + pri_mid_v.size() + pri_lo_v.size() < max_s2_eff) {
+                            if (bl < 14) {
+                                pri_lo_v.push_back(rv);
+                                pri_lo_m.push_back(meta);
+                            } else {
+                                tmp_v.push_back(rv);
+                                tmp_m.push_back(meta);
+                            }
                             if (bl >= 0 && bl <= 64) ++band_cnt[bl];
-                            if (is_hi_s2) ++s2_hi_cnt;
                         }
+                    } else if (is_hi_s2 && s2_hi_cnt < s2_hi_cap && band_cnt[bl] < band_cap) {
+                        pri_hi_v.push_back(rv);
+                        pri_hi_m.push_back(meta);
+                        if (bl >= 0 && bl <= 64) ++band_cnt[bl];
+                        ++s2_hi_cnt;
                     } else if (overflow_v.size() < max_s2_eff) {
                         overflow_v.push_back(rv);
                         overflow_m.push_back(meta);
@@ -4435,12 +4519,23 @@ struct RbSmitmCtx {
                 }
             }
         }
-        for (size_t k = 0; k < overflow_v.size() && tmp_v.size() < max_s2_eff; ++k) {
-            tmp_v.push_back(overflow_v[k]);
-            tmp_m.push_back(overflow_m[k]);
-        }
-        s2_vals.swap(tmp_v);
-        s2_meta.swap(tmp_m);
+        std::vector<uint64_t> merged_v;
+        std::vector<uint32_t> merged_m;
+        merged_v.reserve(max_s2_eff);
+        merged_m.reserve(max_s2_eff);
+        auto _append_part = [&](const std::vector<uint64_t>& pv, const std::vector<uint32_t>& pm) {
+            for (size_t k = 0; k < pv.size() && merged_v.size() < max_s2_eff; ++k) {
+                merged_v.push_back(pv[k]);
+                merged_m.push_back(pm[k]);
+            }
+        };
+        _append_part(pri_mid_v, pri_mid_m);
+        _append_part(tmp_v, tmp_m);
+        _append_part(pri_lo_v, pri_lo_m);
+        _append_part(pri_hi_v, pri_hi_m);
+        _append_part(overflow_v, overflow_m);
+        s2_vals.swap(merged_v);
+        s2_meta.swap(merged_m);
         for (size_t i = 0; i < s2_vals.size(); ++i) {
             low_ht.insert_if_absent(s2_vals[i], pack_low(2, (uint32_t)i));
         }
@@ -13466,10 +13561,24 @@ def _rb_smitm_gpu_wave_exec(
                      s3_vals_g, s3_meta_g, s3_cnt_g, np.uint32(max_s3_eff), band_cnt_g, np.uint32(band_cap),
                      np.uint64(sqrt_hi_s3), np.uint32(hi_cap_s3)),
                 )
+            n_s3_c3 = min(max_s3_eff, int(cp.asnumpy(s3_cnt_g)[0]))
+            if int(vl) >= (1 << 46) and n_s3_c3 < (max_s3_eff // 2) and n_s2 > 0 and n_s1 > 0 and n_s2 <= (1 << 21):
+                n_a2 = min(n_s2, 65536)
+                n_b2 = min(n_s1, 2048)
+                tot2 = n_a2 * n_b2
+                grid2 = min(4096, max(128, (tot2 + blk - 1) // blk))
+                kmap["k_rb_s3_insert"](
+                    (grid2,), (blk,),
+                    (np.uint32(2), s2_g, np.uint32(n_a2), s1_g, np.uint32(n_b2), np.uint64(vl),
+                     low_keys_g, np.uint64(low_mask), s3_ht_keys_g, np.uint64(s3_mask),
+                     s3_vals_g, s3_meta_g, s3_cnt_g, np.uint32(max_s3_eff), band_cnt_g, np.uint32(band_cap),
+                     np.uint64(sqrt_hi_s3), np.uint32(hi_cap_s3)),
+                )
             n_s3 = min(max_s3_eff, int(cp.asnumpy(s3_cnt_g)[0]))
             out["n_s3"] = n_s3
+            out["n_s3_c3"] = n_s3_c3
 
-            # Phase A lookups: `DivMod` (B + S1 + S3[sqrt/8..sqrt_hi]) + `probe_s3_batch` while `s3_ht` resident
+            # Phase A lookups: `DivMod` (B + S1 + S2 + S3[sqrt/8..sqrt_hi] + S4) + `probe_s3_batch`
             if run_divmod and n_s3 > 0 and n_t > 0:
                 s3_ht_idx_g = cp.full(s3_cap_ht, np.uint32(0xFFFFFFFF), dtype=cp.uint32)
                 g_idx = min(4096, max(128, (n_s3 + blk - 1) // blk))
@@ -13477,7 +13586,14 @@ def _rb_smitm_gpu_wave_exec(
                     (g_idx,), (blk,),
                     (s3_vals_g, np.uint32(n_s3), s3_ht_keys_g, s3_ht_idx_g, np.uint64(s3_mask)),
                 )
+                if n_s3 > n_s3_c3:
+                    g_m4 = min(4096, max(128, ((n_s3 - n_s3_c3) + blk - 1) // blk))
+                    kmap["k_rb_s3_mark_c4"](
+                        (g_m4,), (blk,),
+                        (s3_vals_g, np.uint32(n_s3_c3), np.uint32(n_s3), s3_ht_keys_g, s3_ht_idx_g, np.uint64(s3_mask)),
+                    )
 
+                sqrt_lo_dm = max(2, math.isqrt(int(vl)) // 8) if int(vl) >= (1 << 46) else 2
                 div_parts_v = []
                 div_parts_c = []
                 if int(s3_shard_id) == 0:
@@ -13487,36 +13603,61 @@ def _rb_smitm_gpu_wave_exec(
                     if n_s1 > 0:
                         div_parts_v.append(np.asarray(s1_arr, dtype=np.uint64))
                         div_parts_c.append(np.ones(n_s1, dtype=np.uint8))
+                    if n_s2 > 0:
+                        s2_np_dm = np.asarray(s2_arr, dtype=np.uint64)
+                        if int(vl) >= (1 << 46):
+                            s2_np_dm = s2_np_dm[(s2_np_dm >= np.uint64(sqrt_lo_dm)) & (s2_np_dm <= np.uint64(sqrt_hi_s3))]
+                        if len(s2_np_dm) > 0:
+                            div_parts_v.append(s2_np_dm)
+                            div_parts_c.append(np.full(len(s2_np_dm), 2, dtype=np.uint8))
                 div_v_lo = cp.asarray(np.concatenate(div_parts_v)) if div_parts_v else cp.zeros(0, dtype=cp.uint64)
                 div_c_lo = cp.asarray(np.concatenate(div_parts_c)) if div_parts_c else cp.zeros(0, dtype=np.uint8)
 
-                sqrt_lo_dm = max(2, math.isqrt(int(vl)) // 8) if int(vl) >= (1 << 46) else 2
-                s3_slice = s3_vals_g[:n_s3]
-                if int(vl) >= (1 << 46):
-                    s3_dm_filt = s3_slice[(s3_slice >= np.uint64(sqrt_lo_dm)) & (s3_slice <= np.uint64(sqrt_hi_s3))]
-                else:
-                    s3_dm_filt = s3_slice
                 sc_dm = max(1, int(s3_shard_count))
                 si_dm = max(0, min(sc_dm - 1, int(s3_shard_id)))
-                s3_dm_sh = s3_dm_filt[si_dm::sc_dm]
-                max_s3_div = 1_500_000
-                if int(len(s3_dm_sh)) > max_s3_div:
-                    stride_dm = max(1, int(len(s3_dm_sh)) // max_s3_div)
-                    s3_dm_sh = s3_dm_sh[::stride_dm][:max_s3_div]
-                n_s3_div = int(len(s3_dm_sh))
+                max_s3_div = 2_000_000
+                s3_c3_slice = s3_vals_g[:n_s3_c3] if n_s3_c3 > 0 else cp.zeros(0, dtype=cp.uint64)
+                if len(s3_c3_slice) > 0 and int(vl) >= (1 << 46):
+                    s3_c3_filt = s3_c3_slice[(s3_c3_slice >= np.uint64(sqrt_lo_dm)) & (s3_c3_slice <= np.uint64(sqrt_hi_s3))]
+                else:
+                    s3_c3_filt = s3_c3_slice
+                s3_dm_c3 = s3_c3_filt[si_dm::sc_dm]
+                s3_c4_slice = s3_vals_g[n_s3_c3:n_s3] if n_s3 > n_s3_c3 else cp.zeros(0, dtype=cp.uint64)
+                s3_dm_c4 = s3_c4_slice[si_dm::sc_dm] if len(s3_c4_slice) > 0 else s3_c4_slice
+
+                c3_cap = 1_200_000 if len(s3_dm_c4) > 0 else max_s3_div
+                if int(len(s3_dm_c3)) > c3_cap:
+                    stride_c3 = max(1, int(len(s3_dm_c3)) // c3_cap)
+                    s3_dm_c3 = s3_dm_c3[::stride_c3][:c3_cap]
+                c4_cap = max(0, max_s3_div - int(len(s3_dm_c3)))
+                if int(len(s3_dm_c4)) > c4_cap and c4_cap > 0:
+                    stride_c4 = max(1, int(len(s3_dm_c4)) // c4_cap)
+                    s3_dm_c4 = s3_dm_c4[::stride_c4][:c4_cap]
+                elif c4_cap <= 0:
+                    s3_dm_c4 = cp.zeros(0, dtype=cp.uint64)
+
+                n_s3_div = int(len(s3_dm_c3)) + int(len(s3_dm_c4))
                 if n_s3_div > 0:
-                    div_v_g = cp.concatenate([div_v_lo, s3_dm_sh])
-                    div_c_g = cp.concatenate([div_c_lo, cp.full(n_s3_div, 3, dtype=np.uint8)])
+                    dv_cat = [div_v_lo]
+                    dc_cat = [div_c_lo]
+                    if len(s3_dm_c3) > 0:
+                        dv_cat.append(s3_dm_c3)
+                        dc_cat.append(cp.full(int(len(s3_dm_c3)), 3, dtype=np.uint8))
+                    if len(s3_dm_c4) > 0:
+                        dv_cat.append(s3_dm_c4)
+                        dc_cat.append(cp.full(int(len(s3_dm_c4)), 4, dtype=np.uint8))
+                    div_v_g = cp.concatenate(dv_cat)
+                    div_c_g = cp.concatenate(dc_cat)
                 else:
                     div_v_g = div_v_lo
                     div_c_g = div_c_lo
-                del div_v_lo, div_c_lo, s3_dm_filt, s3_dm_sh
+                del div_v_lo, div_c_lo, s3_c3_slice, s3_c3_filt, s3_dm_c3, s3_c4_slice, s3_dm_c4
                 n_div = int(len(div_v_g))
                 if n_div > 0:
                     max_dm = 32_768
                     k_dm_slots = 512 if (n_t * 512 <= max_dm) else (256 if (n_t * 256 <= max_dm) else 128)
                     dm_slots_tot = max(1, n_t * k_dm_slots)
-                    eff_dm_cost = max(int(max_tot_cost), 9 if int(vl) >= (1 << 46) else int(max_tot_cost))
+                    eff_dm_cost = max(int(max_tot_cost), 12 if int(vl) >= (1 << 46) else int(max_tot_cost))
                     dm_best_pk_g = cp.full(dm_slots_tot, np.uint64(0xFFFFFFFFFFFFFFFF), dtype=cp.uint64)
                     dm_cnt_g = cp.zeros(1, dtype=cp.uint32)
                     dm_meta_g = cp.zeros(max_dm, dtype=cp.uint64)
@@ -13699,19 +13840,19 @@ def _rb_smitm_gpu_wave_exec(
                     (s2_g, np.uint32(n_s2), np.uint32(2), np.uint32(max_tot_cost),
                      bloom64_g, np.uint64(bloom_mask), b_ht_keys_g, b_ht_bcost_g, np.uint64(b_ht_mask), ht_best_hit_g),
                 )
-            if n_s3 > 0 and s3_shard_id == 0:
-                g_s3p = min(4096, max(128, (n_s3 + blk - 1) // blk))
+            if n_s3_c3 > 0 and s3_shard_id == 0:
+                g_s3p = min(4096, max(128, (n_s3_c3 + blk - 1) // blk))
                 kmap["k_rb_probe_direct"](
                     (g_s3p,), (blk,),
-                    (s3_vals_g, np.uint32(n_s3), np.uint32(3), np.uint32(max_tot_cost),
+                    (s3_vals_g, np.uint32(n_s3_c3), np.uint32(3), np.uint32(max_tot_cost),
                      bloom64_g, np.uint64(bloom_mask), b_ht_keys_g, b_ht_bcost_g, np.uint64(b_ht_mask), ht_best_hit_g),
                 )
 
             # Symmetric sharded Dual-T4 Streaming: `S_3[shard] o B` + `S_2[shard] o S_1`
             sc = max(1, int(s3_shard_count))
             si = max(0, min(sc - 1, int(s3_shard_id)))
-            s3_lo = (n_s3 * si) // sc
-            s3_hi = (n_s3 * (si + 1)) // sc
+            s3_lo = (n_s3_c3 * si) // sc
+            s3_hi = (n_s3_c3 * (si + 1)) // sc
             if s3_hi > s3_lo and n_b > 0:
                 tot_s3b = (s3_hi - s3_lo) * n_b
                 g_s3b = min(4096, max(256, (tot_s3b + blk - 1) // blk))
@@ -13953,20 +14094,20 @@ def _select_rb_basis(
     with Mitm2Context(sorted(b_set), vl, max_nodes=240_000) as mc:
         cand_targets: list[tuple[int, int]] = []
         if is_hi_vl:
-            for p in (5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 43, 53, 61, 64, 128, 256, 1024, 65536):
+            for p in (5, 7, 11, 13):
                 if p <= vl and p not in b_set:
                     cand_targets.append((0, p))
             if extra_basis:
-                for eb in extra_basis[:24]:
+                for eb in extra_basis[:10]:
                     if 0 < eb <= focus_hi_b and eb not in b_set:
                         cand_targets.append((1, eb))
-            for tv in targets[:16]:
-                for sh in (32, 36, 40, 28, 24):
+            for tv in targets[:12]:
+                for sh in (32, 36, 40):
                     pv = tv >> sh
                     if 16 <= pv <= focus_hi_b and pv not in b_set:
                         cand_targets.append((2, pv))
             if extra_basis:
-                for eb in extra_basis[:12]:
+                for eb in extra_basis[:6]:
                     if focus_hi_b < eb <= vl and eb not in b_set:
                         cand_targets.append((3, eb))
         else:
@@ -13983,11 +14124,11 @@ def _select_rb_basis(
                 if p <= vl and p not in b_set:
                     cand_targets.append((2, p))
         for _, cv in cand_targets:
-            cand_lim = min(22, max_basis_deps - hi_cap_b - 6) if is_hi_vl else (max_basis_deps - 8)
+            cand_lim = min(14, max_basis_deps - hi_cap_b - 8) if is_hi_vl else (max_basis_deps - 8)
             if len(b_set) >= cand_lim:
                 break
             steps = mc.solve_target(cv, max_steps=3, allow_anchor=False)
-            lim_c = min(24, max_basis_deps - hi_cap_b) if is_hi_vl else (max_basis_deps - 4)
+            lim_c = min(16, max_basis_deps - hi_cap_b) if is_hi_vl else (max_basis_deps - 4)
             if steps and len(b_set) + len(steps) <= lim_c:
                 new_hi = sum(1 for _, _, _, rv in steps if rv not in b_set and rv > focus_hi_b) if is_hi_vl else 0
                 if is_hi_vl and (_hi_cnt() + new_hi > hi_cap_b):
@@ -14013,11 +14154,11 @@ def _select_rb_basis(
         return 5
 
     lo_cap_b = max(1, max_basis_deps - hi_cap_b) if is_hi_vl else max_basis_deps
-    # Balanced target quotas for >=46b: ~8 (1-8b), ~12 (9-16b), ~8 (17-24b), ~7 (25b..2*isqrt) = 35 in band, + 5 (>31b)
+    # Balanced target quotas for >=46b (`40` basis): `[5 (1..8b), 9 (9..16b), 10 (17..24b), 11 (25b..2*isqrt), 5 (>31b)]`
     if is_hi_vl:
-        q0 = min(9, max(4, lo_cap_b // 4))
-        q1 = min(13, max(6, lo_cap_b // 3))
-        q2 = max(4, (lo_cap_b - q0 - q1) // 2 + 1)
+        q0 = min(6, max(2, lo_cap_b // 7))
+        q1 = min(10, max(4, (lo_cap_b * 9) // 35))
+        q2 = max(4, (lo_cap_b * 10) // 35)
         q3 = max(3, lo_cap_b - q0 - q1 - q2)
         target_bk = [q0, q1, q2, q3, hi_cap_b, 0]
     else:
@@ -14055,7 +14196,7 @@ def _select_rb_basis(
                         if is_hi_vl:
                             deficit = max(0, target_bk[bk] - b_counts[bk])
                             overfill = max(0, b_counts[bk] - target_bk[bk])
-                            score = -120 * deficit + 250 * overfill + b_counts[bk] * 25 + odd_bon * 5 - min(14, rv.bit_length() // 4)
+                            score = -180 * deficit + 400 * overfill + b_counts[bk] * 30 + odd_bon * 5 - min(14, rv.bit_length() // 4)
                         else:
                             score = b_counts[bk] * 100 + odd_bon * 5 - min(12, rv.bit_length() // 5)
                         cands_step.append((score, rv.bit_length(), op, x, y, rv))
@@ -14065,6 +14206,7 @@ def _select_rb_basis(
         cands_step.sort(key=lambda it: (it[0], -it[1], it[5]))
         added = 0
         picked_bk: set[int] = set()
+        step_cap = 2 if is_hi_vl else 4
         for _, _, op, x, y, rv in cands_step:
             if len(b_set) >= max_basis_deps:
                 break
@@ -14082,7 +14224,7 @@ def _select_rb_basis(
             b_set.add(rv)
             picked_bk.add(bk)
             added += 1
-            if added >= 4:
+            if added >= step_cap:
                 break
         if added == 0:
             max_no_prog += 1
@@ -14385,7 +14527,7 @@ def _rb_smitm_exec_wave_on_targets(
                         continue
                     ed_list.extend(td)
                     ok_dm = True
-                    if cq == 3:
+                    if cq >= 3:
                         qa, qb = int(dm_qav[k_i]), int(dm_qbv[k_i])
                         ta, tb = _trace_low(qa), _trace_low(qb)
                         q_ed = _rb_decode_op6(q_pop, qa, qb, vl)
@@ -14402,7 +14544,7 @@ def _rb_smitm_exec_wave_on_targets(
                     if not ok_dm:
                         continue
                     if sign != 0 and r_v > 0:
-                        if cr == 3:
+                        if cr >= 3:
                             ra, rb = int(dm_rav[k_i]), int(dm_rbv[k_i])
                             ta, tb = _trace_low(ra), _trace_low(rb)
                             r_ed = _rb_decode_op6(r_pop, ra, rb, vl)
@@ -14601,7 +14743,7 @@ def rb_smitm_solve_puzzle(
 
     uncov = [t for t in active_targets if t not in target_best_recipes]
     rem_bud = float(time_budget_s) - (time.monotonic() - t0)
-    if int(max_waves) >= 2 and uncov and rem_bud > 8.0:
+    if int(max_waves) >= 2 and uncov and rem_bud > 3.5:
         used_in_w0: Counter[int] = Counter()
         for t in active_targets:
             recs = target_best_recipes.get(t)

@@ -5247,6 +5247,155 @@ def test_p0_p1_p2_deep_pipeline_upgrades():
     assert "attr_dict_vals" in orch_pipe_src and 'gn_diag["discovered_hubs"]' in orch_pipe_src and "combined_post_edges" in orch_pipe_src
 
 
+def test_scored0255_budget_unlock_and_rb_mode2_divmod(monkeypatch):
+    """
+    Regression test for scored_0255 (>400 -> <=363 CPU / full Dual-T4 GPU) fixes:
+      1. `_RB_SMITM_CUDA_SRC` supports `mode=2` (`S2[:65536] x S1[:2048]`, bit 30 `s3_meta`),
+         `k_rb_s3_mark_c4` cost-4 tagging via bit 31 of `s3_ht_idx`, `cq >= 3`/`cr >= 3`,
+         and unconstrained `(q in S3/S4, r in S3/S4)` `k_rb_divmod_s3`.
+      2. `_select_rb_basis` keeps `34..36/40 <= 2*isqrt(vl)` AND populates `>= 14` nodes in `17..31b`.
+      3. `orchestrator` Stage 1B/DAG/Stage 1C/Pass 2A unlocks `dag_synthesizer` (`>= 7.5s`) and
+         full Dual-T4 `gpu_native_solve_puzzle` (`max_saddle_cuts >= 2`, `wave_max_cap > 80M`) on `scored_0255`.
+    """
+    import inspect
+    import math
+    import numpy as np
+    import src.mitm2_engine as m2
+    import src.orchestrator as orch
+    import src.solvers.algebraic_peel as ap
+    import src.solvers.dag_synthesizer as ds
+    from src.utils import apply_op, load_puzzles
+
+    cuda_src = m2._RB_SMITM_CUDA_SRC
+    assert "void k_rb_s3_mark_c4(" in cuda_src
+    assert "(m >> 30) != 0U" in cuda_src and "0xFFFFU" in cuda_src and "0x7FFU" in cuda_src
+    assert "if (cq >= 3 && sq_idx != 0xFFFFFFFFU)" in cuda_src
+    assert "if ((cq >= 3 && sq == 0xFFFFFFFFU) || (cr >= 3 && sr == 0xFFFFFFFFU)) return;" in cuda_src
+    assert "if (cq < 0 && (focus_hi >= vl || q <= focus_hi))" in cuda_src
+
+    wave_exec_src = inspect.getsource(m2._rb_smitm_gpu_wave_exec)
+    assert "np.uint32(2)" in wave_exec_src and "k_rb_s3_mark_c4" in wave_exec_src
+    assert "eff_dm_cost = max(int(max_tot_cost), 12" in wave_exec_src
+    assert "s3_vals_g, np.uint32(n_s3_c3)" in wave_exec_src
+
+    rb_solve_src = inspect.getsource(m2.rb_smitm_solve_puzzle)
+    assert "rem_bud > 3.5" in rb_solve_src
+
+    p2_src = inspect.getsource(orch._pass2_worker)
+    assert "gpu_native_p2" in p2_src
+
+    pzs = {p.id: p for p in load_puzzles("data/puzzles.csv")}
+    p_0255 = pzs["scored_0255"]
+    vl = p_0255.value_limit
+    focus_hi = 2 * math.isqrt(vl)
+    b_l, _ = m2._select_rb_basis(p_0255, max_basis_deps=40)
+    assert len(b_l) == 40
+    n_lo = sum(1 for v in b_l if v <= focus_hi)
+    n_mid_hi = sum(1 for v in b_l if v <= focus_hi and v.bit_length() >= 17)
+    assert 34 <= n_lo <= 36
+    assert n_mid_hi >= 14, f"Expected >=14 17..31b basis anchors, got {n_mid_hi}"
+
+    # Verify orchestrator unlocks Stage 1B fast exit, >=7.5s DAG budget, and unthrottled Stage 1C gpu_native
+    seen: dict = {}
+    hard_32 = [t for t in p_0255.targets if t not in set(p_0255.seeds)]
+
+    def _fake_s1b(puzzle, **kwargs):
+        seen["s1b_bud"] = kwargs.get("time_budget_s")
+        return {
+            "best_prog": None, "var_progs": [], "edges": [],
+            "peeled_defs": {}, "peeled_certain": set(),
+            "hard_targets": list(hard_32), "spine_hubs": [],
+            "fixed_defs": {}, "forced_roots": [],
+        }
+
+    def _fake_dg(puzzle, **kwargs):
+        seen["dg_bud"] = kwargs.get("max_time_s")
+        return None
+
+    def _fake_rb_smitm(puzzle, **kwargs):
+        out_d = kwargs.get("out_diag")
+        if isinstance(out_d, dict):
+            out_d["target_min_cost"] = {}
+        return None
+
+    def _fake_gn(puzzle, **kwargs):
+        seen["gn_kwargs"] = dict(kwargs)
+        from src.solvers import binary_shared
+        return binary_shared.solve(puzzle)
+
+    monkeypatch.setattr(ap, "run_stage1b_peeling_cascade", _fake_s1b)
+    monkeypatch.setattr(ds, "solve", _fake_dg)
+    monkeypatch.setattr(orch, "rb_smitm_solve_puzzle", _fake_rb_smitm)
+    monkeypatch.setattr(orch, "gpu_native_solve_puzzle", _fake_gn)
+    monkeypatch.setattr(orch, "has_gpu_mitm", lambda: True)
+
+    prog, _ = orch._solve_puzzle_with_telemetry(p_0255, sa_time=0.0, sa_threads=1, require_gpu=False, pass_stage=1)
+    assert prog and verify_program(p_0255, prog).valid
+    assert seen["s1b_bud"] <= 1.35
+    assert seen["dg_bud"] >= 7.5
+    gn_kw = seen["gn_kwargs"]
+    assert gn_kw["wave_max_cap"] > 80_000_000
+    assert gn_kw["max_no_improve_waves"] >= 2
+    assert gn_kw["max_saddle_cuts"] >= 2
+    assert gn_kw["time_budget_s"] >= 10.0
+
+    # Verify mocked GPU reconstruction accepts mode=2 (cq=4) + (cr=3) DivMod target hit
+    t_test = 169562038344110486
+    p_dm = Puzzle(id="rb_mode2_dm_test", seeds=[11, 21, 25, 31], targets=[t_test], value_limit=1 << 60)
+    # Build tiny mode=2 DivMod hit payload using exact S1/S2 ops
+    d_v = 649389425  # q*d + r where r=11, q=261109947 -> t = q*d + r
+    q_v = 261109947
+    r_v = 11
+    qa, q_op, qb = 12433807, 3, 21  # '*' -> 12433807 * 21 = 261109947
+    called_wave = []
+
+    def _fake_dispatch(payload, *, multi_gpu=True):
+        called_wave.append(payload)
+        dm_meta = np.array([(9 << 60) | (1 << 58) | (4 << 55) | (0 << 52) | (0 << 44) | (q_op << 8) | 255], dtype=np.uint64)
+        return [{
+            "n_s3": 1,
+            "n_s3_c3": 1,
+            "dm_hits": (
+                dm_meta,
+                np.array([d_v], dtype=np.uint64),
+                np.array([q_v], dtype=np.uint64),
+                np.array([r_v], dtype=np.uint64),
+                np.array([qa], dtype=np.uint64),
+                np.array([qb], dtype=np.uint64),
+                np.array([0], dtype=np.uint64),
+                np.array([0], dtype=np.uint64),
+            ),
+            "d_s3_defs": {d_v: (25975577, 3, 25)},
+            "s3_probe_hits": None,
+            "stream_hits": None,
+        }]
+
+    b_fake = sorted({11, 21, 25, 31, 101, 211, 307, 401})
+    b_defs_fake = {}
+    # Seed needed intermediates cleanly via extra_recipes / basis defs
+    # Actually use seeds directly that contain qa & 25975577's factors? Better: include them in b_fake & b_defs_fake:
+    b_defs_fake[307 * 401] = ("*", 307, 401)
+    b_defs_fake[25975577] = ("*", 307 * 401, 211)
+    b_defs_fake[101 * 401] = ("*", 101, 401)
+    b_defs_fake[qa] = ("*", 101 * 401, 307)
+    b_all = sorted(set(b_fake) | set(b_defs_fake.keys()))
+
+    monkeypatch.setattr(m2, "_rb_smitm_dispatch_gpu_wave", _fake_dispatch)
+    lib_c = m2.get_mitm2_clib()
+    recs_out: dict = collections.defaultdict(list)
+    seen_s: dict = collections.defaultdict(set)
+    mc, _ = m2._rb_smitm_exec_wave_on_targets(
+        lib_c, 1 << 60, {11, 21, 25, 31}, b_all, b_defs_fake, [t_test],
+        eff_max_s2=16384, max_s3=100_000, eff_thr=1, mid40_l2_ht=False,
+        multi_gpu=False,
+        max_tot_cost=12, use_fallback_4=False, max_shift_s1=8, max_ms_rho=200,
+        target_best_recipes=recs_out, seen_t_sigs=seen_s,
+    )
+    assert called_wave and mc.get(t_test, 999) <= 9
+    assert t_test in recs_out and any(apply_op(op, a, b, 1 << 60) == rv for _, ed_t in recs_out[t_test] for op, a, b, rv in ed_t)
+
+
+
 
 
 

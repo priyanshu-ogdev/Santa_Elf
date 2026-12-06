@@ -465,11 +465,21 @@ def _solve_puzzle_with_telemetry(
         t_st_1b = time.perf_counter()
         try:
             from src.solvers.algebraic_peel import run_stage1b_peeling_cascade
+            s1b_bud = (
+                max(0.8, min(1.3, 1.15 * b_mult))
+                if (
+                    audit.family == "independent"
+                    and puzzle.value_limit >= (1 << 46)
+                    and not audit.cluster_pairs
+                    and len(puzzle.targets) >= 12
+                )
+                else max(2.2, min(4.2, 3.8 * b_mult))
+            )
             s1b_res = run_stage1b_peeling_cascade(
                 puzzle,
                 ram_gb=ram_gb,
                 sa_threads=eff_thr,
-                time_budget_s=max(2.2, min(4.2, 3.8 * b_mult)),
+                time_budget_s=s1b_bud,
                 extra_recipes=(gpu_seed_edges or None),
                 audit=audit,
                 out_diag=s1b_diag,
@@ -503,6 +513,12 @@ def _solve_puzzle_with_telemetry(
             and ((not candidates) or (len(hard_targets) > (n_tgt_distinct // 2) and (n_peeled_cheap * 10 < n_tgt_distinct * 4)))
         ):
             t_st_dg = time.perf_counter()
+            if puzzle.value_limit >= (1 << 46) and n_peeled_cheap == 0:
+                dg_bud = min(13.5, max(7.5, policy.dag_time_budget_s * 0.72) * b_mult)
+            elif puzzle.value_limit >= (1 << 46):
+                dg_bud = min(8.5, max(5.0, policy.dag_time_budget_s * 0.50) * b_mult)
+            else:
+                dg_bud = min(3.8, max(2.2, policy.dag_time_budget_s * 0.45) * b_mult)
             try:
                 dg_prog = dag_synthesizer.solve(
                     puzzle,
@@ -511,7 +527,7 @@ def _solve_puzzle_with_telemetry(
                     gpu_pre_edges=(gpu_seed_edges or None),
                     sa_threads=eff_thr,
                     skip_internal_gpu=True,
-                    max_time_s=min(2.8, max(1.8, policy.dag_time_budget_s * 0.45) * b_mult),
+                    max_time_s=dg_bud,
                 )
                 if dg_prog is not None and verify_program(puzzle, dg_prog).valid:
                     candidates.append(("dag_synthesizer", dg_prog))
@@ -596,26 +612,43 @@ def _solve_puzzle_with_telemetry(
                 diag_warn("orch_rb_smitm", f"{puzzle.id}", e_rb)
             stage_times["gpu_rb_smitm"] = time.perf_counter() - t_st_rb
 
-            # Bounded <=6s `gpu_native` safety net ONLY if any `T_hard` target still lacks cost <= 7
+            # Unlock full `gpu_native` + Saddle-MST if RB-SMitM left >=50% hard targets (>=8) on >=46b; bounded fallback otherwise
             rb_costs = rb_diag.get("target_min_cost") or {}
             still_hard = [t for t in hard_targets if rb_costs.get(t, 10**9) > 7]
-            if still_hard and require_gpu and policy.run_gpu_native and gpu_native_solve_puzzle is not None:
+            if still_hard and use_gpu and policy.run_gpu_native and gpu_native_solve_puzzle is not None:
                 t_st_gn = time.perf_counter()
                 try:
                     set_gpu_multi_active(_effective_gpu_multi())
                     gn_edges_in = list(dict.fromkeys(list(gpu_seed_edges) + gpu_edges_1c))
+                    gn_heavy = (puzzle.value_limit >= (1 << 46)) and (len(still_hard) >= max(8, len(hard_targets) // 2))
+                    if gn_heavy:
+                        gn_max_s2 = int(prof_w.get("gpu_mitm2_pool", policy.gpu_wave_max_cap))
+                        gn_wave0 = int(policy.gpu_wave0_cap)
+                        gn_wave_max = int(policy.gpu_wave_max_cap)
+                        gn_no_imp = 2
+                        gn_saddle = max(2, min(3, int(policy.max_saddle_cuts)))
+                        gn_bud = min(22.0, max(10.0, policy.gpu_time_budget_s * 0.78) * b_mult)
+                        gn_trials = min(256, max(128, int(prof_w.get("compiler_trials", 192))))
+                    else:
+                        gn_max_s2 = min(80_000_000, int(prof_w.get("gpu_mitm2_pool", 80_000_000)))
+                        gn_wave0 = min(64_000_000, policy.gpu_wave0_cap)
+                        gn_wave_max = min(80_000_000, policy.gpu_wave_max_cap)
+                        gn_no_imp = 1
+                        gn_saddle = 1
+                        gn_bud = min(6.0, max(3.5, 5.5 * b_mult))
+                        gn_trials = min(128, max(64, int(prof_w.get("compiler_trials", 128))))
                     gn_prog = gpu_native_solve_puzzle(
                         puzzle,
                         seed_prog=seed_1c,
-                        max_s2=min(80_000_000, int(prof_w.get("gpu_mitm2_pool", 80_000_000))),
-                        compile_trials=min(128, max(64, int(prof_w.get("compiler_trials", 128)))),
-                        max_no_improve_waves=1,
+                        max_s2=gn_max_s2,
+                        compile_trials=gn_trials,
+                        max_no_improve_waves=gn_no_imp,
                         extra_basis=(spine_hubs or None),
                         extra_recipes=(gn_edges_in or None),
-                        wave0_cap=min(64_000_000, policy.gpu_wave0_cap),
-                        wave_max_cap=min(80_000_000, policy.gpu_wave_max_cap),
-                        time_budget_s=min(6.0, max(3.5, 5.5 * b_mult)),
-                        max_saddle_cuts=1,
+                        wave0_cap=gn_wave0,
+                        wave_max_cap=gn_wave_max,
+                        time_budget_s=gn_bud,
+                        max_saddle_cuts=gn_saddle,
                         cpsat_workers=eff_thr,
                         sa_time=max(0.25, min(1.0, sa_time)),
                         sa_threads=eff_thr,
@@ -1094,6 +1127,42 @@ def _pass2_worker(args: tuple) -> tuple[str, list[list], int, dict]:
                 if rb2_p is not None and len(rb2_p) < len(cur_best) and verify_program(puzzle, rb2_p).valid:
                     cur_best = rb2_p
                     winner_tag = "rb_smitm_v2"
+            if (
+                use_gpu
+                and winner_tag == "incumbent"
+                and puzzle.value_limit >= (1 << 46)
+                and gpu_native_solve_puzzle is not None
+                and (dl - time.monotonic()) >= 10.0
+            ):
+                try:
+                    from src.solvers.fast_engine import get_ram_profile
+                    prof_w2 = get_ram_profile(ram_gb)
+                    pol2 = audit_puzzle_latent_structure(puzzle).policy
+                    set_gpu_multi_active(_effective_gpu_multi())
+                    gn_bud2 = max(6.0, min(18.0, (dl - time.monotonic()) * 0.45))
+                    gn2_p = gpu_native_solve_puzzle(
+                        puzzle,
+                        seed_prog=cur_best,
+                        max_s2=int(prof_w2.get("gpu_mitm2_pool", pol2.gpu_wave_max_cap)),
+                        compile_trials=192,
+                        max_no_improve_waves=2,
+                        extra_basis=(extra_hubs or None),
+                        wave0_cap=int(pol2.gpu_wave0_cap),
+                        wave_max_cap=int(pol2.gpu_wave_max_cap),
+                        time_budget_s=gn_bud2,
+                        max_saddle_cuts=max(2, min(3, int(pol2.max_saddle_cuts))),
+                        cpsat_workers=eff_thr,
+                        sa_time=0.6,
+                        sa_threads=eff_thr,
+                        multi_gpu=None,
+                        require_nvrtc=bool(require_gpu),
+                        run_host_sync=False,
+                    )
+                    if gn2_p is not None and len(gn2_p) < len(cur_best) and verify_program(puzzle, gn2_p).valid:
+                        cur_best = gn2_p
+                        winner_tag = "gpu_native_p2"
+                except Exception:
+                    pass
             if use_gpu and (dl - time.monotonic()) >= 3.5:
                 c_bud = max(3.0, min(16.0, (dl - time.monotonic()) * 0.62))
                 c_p = gpu_cone_lns_polish(
